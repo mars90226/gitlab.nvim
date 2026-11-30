@@ -8,6 +8,7 @@ local client = require("gitlab.client")
 local u = require("gitlab.utils")
 local popup = require("gitlab.popup")
 local git = require("gitlab.git")
+local git_async = require("gitlab.git_async")
 local hunks = require("gitlab.hunks")
 local discussions = require("gitlab.actions.discussions")
 local draft_notes = require("gitlab.actions.draft_notes")
@@ -200,19 +201,66 @@ M.create_comment_layout = function(opts)
   popup.set_up_autocommands(M.comment_popup, layout, current_win)
 
   local unlinked = opts.unlinked or false
+  local check_upstream = not unlinked and opts.discussion_id == nil
+  local source_repo, source_branch, source_upstream, source_sha
+  if check_upstream then
+    source_repo = git.base_dir()
+    source_branch = git.get_current_branch()
+    source_upstream = git.get_remote_branch()
+    if source_repo and source_branch then
+      source_sha = git.get_branch_sha(source_repo, source_branch)
+    end
+  end
+
+  local upstream_ok
+  local function check_branch()
+    if not source_repo or not source_sha or not source_upstream then
+      return
+    end
+    upstream_ok = nil
+    git_async.check_revision_up_to_date_on_remote(source_sha, source_upstream, source_repo, function(up_to_date)
+      upstream_ok = up_to_date
+    end, vim.log.levels.ERROR)
+  end
+
+  local function submit(text)
+    if check_upstream then
+      if not source_repo or not source_branch or not source_sha or not source_upstream then
+        u.notify(
+          "No upstream was available when this comment was opened. Reopen it after configuring one.",
+          vim.log.levels.ERROR
+        )
+        return false
+      end
+      if upstream_ok == nil then
+        u.notify("Checking upstream. Submit again once it passes.", vim.log.levels.INFO)
+        return false
+      end
+      if git.get_branch_sha(source_repo, source_branch) ~= source_sha then
+        u.notify("The source branch has changed. Reopen the comment on the updated diff.", vim.log.levels.ERROR)
+        return false
+      end
+      if not upstream_ok then
+        check_branch()
+        u.notify("Retrying upstream check. Submit again once it passes.", vim.log.levels.INFO)
+        return false
+      end
+    end
+    confirm_create_comment(text, unlinked, opts.discussion_id)
+    vim.api.nvim_set_current_win(current_win)
+  end
 
   ---Keybinding for focus on draft section
   popup.set_popup_keymaps(M.draft_popup, function()
-    local text = u.get_buffer_text(M.comment_popup.bufnr)
-    confirm_create_comment(text, unlinked, opts.discussion_id)
-    vim.api.nvim_set_current_win(current_win)
+    return submit(u.get_buffer_text(M.comment_popup.bufnr))
   end, miscellaneous.toggle_bool, popup.non_editable_popup_opts)
 
   ---Keybinding for focus on text section
-  popup.set_popup_keymaps(M.comment_popup, function(text)
-    confirm_create_comment(text, unlinked, opts.discussion_id)
-    vim.api.nvim_set_current_win(current_win)
-  end, miscellaneous.attach_file, popup.editable_popup_opts)
+  popup.set_popup_keymaps(M.comment_popup, submit, miscellaneous.attach_file, popup.editable_popup_opts)
+
+  if check_upstream then
+    check_branch()
+  end
 
   vim.schedule(function()
     local draft_mode = state.settings.discussion_tree.draft_mode
@@ -375,10 +423,6 @@ M.can_create_comment = function(must_be_visual)
   end
   if state.settings.reviewer_settings.diffview.imply_local and has_changes then
     u.notify("Cannot leave comments on changed files, please stash or commit and push", vim.log.levels.ERROR)
-    return false
-  end
-
-  if not git.check_current_branch_up_to_date_on_remote(vim.log.levels.ERROR) then
     return false
   end
 

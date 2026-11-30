@@ -88,7 +88,9 @@ M.set_popup_keymaps = function(popup, action, linewise_action, opts)
     vim.keymap.set("n", settings.keymaps.popup.perform_action, function()
       local text = u.get_buffer_text(popup.bufnr)
       if opts.action_before_close then
-        action(text, popup.bufnr)
+        if action(text, popup.bufnr) == false then
+          return
+        end
         exit(popup, opts)
       else
         exit(popup, opts)

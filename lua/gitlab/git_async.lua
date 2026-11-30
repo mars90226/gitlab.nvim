@@ -8,8 +8,9 @@ local M = {}
 ---Run a system command asynchronously.
 ---@param command string[]
 ---@param on_exit OnExitCallback
-local run_system_async = function(command, on_exit)
-  vim.system(command, { text = true }, function(result)
+---@param cwd? string
+local run_system_async = function(command, on_exit, cwd)
+  vim.system(command, { text = true, cwd = cwd }, function(result)
     vim.schedule(function()
       if result.code ~= 0 then
         require("gitlab.utils").notify(result.stderr, vim.log.levels.ERROR)
@@ -44,13 +45,14 @@ end
 ---Fetch the remote branch.
 ---@param remote_branch string The name of the repo and branch to fetch (e.g., "origin/some_branch")
 ---@param on_exit OnExitCallback
-M.fetch_remote_branch = function(remote_branch, on_exit)
+---@param cwd? string
+M.fetch_remote_branch = function(remote_branch, on_exit, cwd)
   local remote, branch = string.match(remote_branch, "([^/]+)/(.+)")
   if not remote or not branch then
     on_exit(nil, "Invalid remote branch format: " .. remote_branch)
     return
   end
-  run_system_async({ "git", "fetch", remote, branch }, on_exit)
+  run_system_async({ "git", "fetch", remote, branch }, on_exit, cwd)
 end
 
 ---Function to run on the result of getting the ahead and behind in the get_ahead_behind
@@ -59,14 +61,16 @@ end
 
 ---Determines the number of commits the current branch is ahead of or behind the remote
 ---branch and runs on_exit callback with the values.
----@param current_branch? string
+---@param local_revision? string Branch name or commit SHA
 ---@param remote_branch? string
 ---@param on_exit GetAheadBehindCallback
-M.get_ahead_behind = function(current_branch, remote_branch, on_exit)
-  if current_branch == nil or remote_branch == nil then
+---@param cwd? string
+M.get_ahead_behind = function(local_revision, remote_branch, on_exit, cwd)
+  if local_revision == nil or remote_branch == nil then
     on_exit(nil, nil, remote_branch)
     return
   end
+  cwd = cwd or vim.fn.getcwd()
 
   ---Callback to run after the async `git fetch` call exits.
   ---@param result? string The stdout from the `git fetch` call if any
@@ -75,7 +79,7 @@ M.get_ahead_behind = function(current_branch, remote_branch, on_exit)
     if result ~= nil then
       local u = require("gitlab.utils")
       run_system_async(
-        { "git", "rev-list", "--left-right", "--count", current_branch .. "..." .. remote_branch },
+        { "git", "rev-list", "--left-right", "--count", local_revision .. "..." .. remote_branch },
         --- The function to run after the async `git rev-list` call exits.
         ---@param r? string The stdout from the `git rev-list` call if any
         ---@param e? string The stderr from the `git rev-list` call if any
@@ -92,7 +96,8 @@ M.get_ahead_behind = function(current_branch, remote_branch, on_exit)
             return
           end
           on_exit(tonumber(ahead), tonumber(behind), remote_branch)
-        end
+        end,
+        cwd
       )
     elseif err ~= nil then
       require("gitlab.utils").notify("Error fetching remote-tracking branch: " .. err, vim.log.levels.ERROR)
@@ -100,28 +105,30 @@ M.get_ahead_behind = function(current_branch, remote_branch, on_exit)
     end
   end
 
-  M.fetch_remote_branch(remote_branch, fetch_remote_branch_callback)
+  M.fetch_remote_branch(remote_branch, fetch_remote_branch_callback, cwd)
 end
 
----Callback to run on the result of getting the ahead and behind in
----check_current_branch_up_to_date_on_remote.
----@param ahead? integer The number of commits the current branch is ahead of remote
----@param behind? integer The number of commits the current branch is behind remote
----@param remote_branch? string The remote from which to pull
-local check_up_to_date_callback = function(ahead, behind, remote_branch)
-  require("gitlab.state").ahead_behind = { ahead, behind }
-  require("gitlab.git").evaluate_ahead_behind(ahead, behind, remote_branch, vim.log.levels.WARN)
+---Check whether a local revision is up-to-date with its remote, without waiting for the fetch.
+---@param local_revision? string
+---@param remote_branch? string
+---@param cwd string
+---@param on_exit? fun(up_to_date: boolean)
+---@param log_level? vim.log.levels
+M.check_revision_up_to_date_on_remote = function(local_revision, remote_branch, cwd, on_exit, log_level)
+  local git = require("gitlab.git")
+  M.get_ahead_behind(local_revision, remote_branch, function(ahead, behind, upstream)
+    require("gitlab.state").ahead_behind = { ahead, behind }
+    local up_to_date = git.evaluate_ahead_behind(ahead, behind, upstream, log_level or vim.log.levels.WARN)
+    if on_exit then
+      on_exit(up_to_date)
+    end
+  end, cwd)
 end
 
----Evaluate if local is up-to-date with remote and notify user.
----This is a non-blocking function. For a blocking version that can be used to abort
----further execution if branch is not up-to-date use
----gitlab.git.check_current_branch_up_to_date_on_remote.
+---Check the current branch and report its status.
 M.check_current_branch_up_to_date_on_remote = function()
   local git = require("gitlab.git")
-  local current_branch = git.get_current_branch()
-  local remote_branch = git.get_remote_branch()
-  M.get_ahead_behind(current_branch, remote_branch, check_up_to_date_callback)
+  M.check_revision_up_to_date_on_remote(git.get_current_branch(), git.get_remote_branch(), vim.fn.getcwd())
 end
 
 return M

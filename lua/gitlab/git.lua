@@ -45,6 +45,14 @@ M.base_dir = function()
   return run_system({ "git", "rev-parse", "--show-toplevel" })
 end
 
+---Resolve a local branch in a specific worktree.
+---@param cwd string
+---@param branch string
+---@return string?
+M.get_branch_sha = function(cwd, branch)
+  return run_system({ "git", "-C", cwd, "rev-parse", "--verify", "refs/heads/" .. branch })
+end
+
 ---Switch the current project to the given branch.
 ---@param branch string The branch to switch to
 ---@return string?, string?
