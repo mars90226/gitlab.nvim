@@ -1,0 +1,227 @@
+local client = require("gitlab.client")
+local comment = require("gitlab.actions.comment")
+local git = require("gitlab.git")
+local git_async = require("gitlab.git_async")
+local state = require("gitlab.state")
+
+describe("inline comment upstream check", function()
+  local original_check, original_request, original_revisions, original_location
+  local original_git, original_system, original_cwd, original_ahead_behind
+  local fixture
+  local finish_check, checks, requests, layout
+
+  before_each(function()
+    original_check = git_async.check_revision_up_to_date_on_remote
+    original_request = client.send_request
+    original_revisions = state.MR_REVISIONS
+    original_location = comment.location
+    original_git = { git.base_dir, git.get_current_branch, git.get_remote_branch, git.get_branch_sha }
+    original_system = vim.system
+    original_cwd = vim.fn.getcwd()
+    original_ahead_behind = state.ahead_behind
+    finish_check, checks, requests, layout = nil, 0, {}, nil
+    fixture = nil
+
+    git.base_dir = function()
+      return original_cwd
+    end
+    git.get_current_branch = function()
+      return "main"
+    end
+    git.get_remote_branch = function()
+      return "origin/main"
+    end
+    git.get_branch_sha = function()
+      return "head"
+    end
+    git_async.check_revision_up_to_date_on_remote = function(_, _, _, on_exit)
+      checks = checks + 1
+      finish_check = on_exit
+    end
+    client.send_request = function(endpoint, method, body)
+      requests[#requests + 1] = { endpoint, method, body }
+    end
+    state.MR_REVISIONS = { { head_commit_sha = "head" } }
+    comment.location = {
+      reviewer_data = { file_name = "sample.txt", old_file_name = "sample.txt", start_line = 2, end_line = 2 },
+      location_data = { new_line = 2 },
+    }
+  end)
+
+  after_each(function()
+    if layout then
+      layout:unmount()
+    end
+    git_async.check_revision_up_to_date_on_remote = original_check
+    git.base_dir, git.get_current_branch, git.get_remote_branch, git.get_branch_sha = unpack(original_git)
+    vim.system = original_system
+    vim.cmd.cd(original_cwd)
+    if fixture then
+      vim.fn.delete(fixture, "rf")
+    end
+    client.send_request = original_request
+    state.MR_REVISIONS = original_revisions
+    state.ahead_behind = original_ahead_behind
+    comment.location = original_location
+  end)
+
+  local function open(opts)
+    layout = comment.create_comment_layout(opts)
+    layout:mount()
+    -- Let the layout finish initializing its draft toggle.
+    assert.is_true(vim.wait(1000, function()
+      return vim.api.nvim_buf_get_lines(comment.draft_popup.bufnr, 0, 1, false)[1] ~= ""
+    end))
+    vim.api.nvim_buf_set_lines(comment.comment_popup.bufnr, 0, -1, false, { "typed comment" })
+  end
+
+  local function submit(popup)
+    vim.api.nvim_set_current_win(popup.winid)
+    vim.api.nvim_feedkeys(state.settings.keymaps.popup.perform_action, "xt", false)
+  end
+
+  it("keeps both submit paths open until the upstream check passes", function()
+    open({ unlinked = false })
+    assert.equals(1, checks)
+    local editor = comment.comment_popup
+    submit(editor)
+    submit(comment.draft_popup)
+    assert.same({}, requests)
+    assert.equals(1, checks)
+    assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(editor.bufnr, 0, -1, false))
+
+    finish_check(true)
+    assert.same({}, requests)
+    submit(editor)
+    assert.equals(1, #requests)
+    assert.equals("POST", requests[1][2])
+    assert.equals("typed comment", requests[1][3].comment)
+    assert.equals(2, requests[1][3].new_line)
+  end)
+
+  it("retains the text after a failed check and lets the next submit retry", function()
+    open({ unlinked = false })
+    local editor = comment.comment_popup
+    finish_check(false)
+    submit(editor)
+    assert.equals(2, checks)
+    assert.same({}, requests)
+    assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(editor.bufnr, 0, -1, false))
+
+    finish_check(true)
+    submit(comment.draft_popup)
+    assert.equals(1, #requests)
+    assert.equals("typed comment", requests[1][3].comment)
+  end)
+
+  it("opens and submits unlinked notes without checking the upstream", function()
+    open({ unlinked = true })
+    submit(comment.comment_popup)
+    assert.equals(0, checks)
+    assert.equals(1, #requests)
+  end)
+
+  it("keeps the comment open if the source branch moves after validation", function()
+    open({ unlinked = false })
+    finish_check(true)
+    git.get_branch_sha = function()
+      return "updated"
+    end
+    submit(comment.comment_popup)
+    assert.same({}, requests)
+    assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(comment.comment_popup.bufnr, 0, -1, false))
+  end)
+
+  local function run_git(cwd, ...)
+    local command =
+      { "git", "-c", "commit.gpgsign=false", "-c", "user.name=Test", "-c", "user.email=test@example.invalid" }
+    vim.list_extend(command, { ... })
+    local result = original_system(command, { cwd = cwd, text = true }):wait()
+    assert.equals(0, result.code, result.stderr)
+    return vim.trim(result.stdout)
+  end
+
+  local function open_with_two_repos()
+    git.base_dir, git.get_current_branch, git.get_remote_branch, git.get_branch_sha = unpack(original_git)
+    git_async.check_revision_up_to_date_on_remote = original_check
+    fixture = vim.fn.tempname()
+    vim.fn.mkdir(fixture, "p")
+    run_git(fixture, "init", "-q", "--bare", "--initial-branch=main", "remote")
+    run_git(fixture, "init", "-q", "--initial-branch=main", "source")
+    local source = fixture .. "/source"
+    local other = fixture .. "/other"
+    run_git(source, "commit", "-q", "--allow-empty", "-m", "base")
+    run_git(source, "remote", "add", "origin", fixture .. "/remote")
+    run_git(source, "push", "-qu", "origin", "main")
+    run_git(fixture, "clone", "-q", fixture .. "/remote", other)
+    run_git(source, "commit", "-q", "--allow-empty", "-m", "ahead")
+    assert.equals("1\t0", run_git(source, "rev-list", "--left-right", "--count", "main...origin/main"))
+    assert.equals("0\t0", run_git(other, "rev-list", "--left-right", "--count", "main...origin/main"))
+
+    -- Hold the real fetch result so directory changes are deterministic.
+    vim.system = function(command, opts, on_exit)
+      if command[1] == "git" and command[2] == "fetch" then
+        return original_system(command, opts, function(result)
+          vim.schedule(function()
+            finish_check = function()
+              on_exit(result)
+            end
+          end)
+        end)
+      end
+      return original_system(command, opts, on_exit)
+    end
+
+    vim.cmd.cd(source)
+    open({ unlinked = false })
+    return source, other
+  end
+
+  local function finish_fetch(expected)
+    assert.is_true(
+      vim.wait(3000, function()
+        return finish_check ~= nil
+      end),
+      "fetch did not run"
+    )
+    state.ahead_behind = nil
+    local callback = finish_check
+    finish_check = nil
+    callback()
+    assert.is_true(
+      vim.wait(3000, function()
+        return state.ahead_behind ~= nil
+      end),
+      "upstream result was not published"
+    )
+    assert.same(expected, state.ahead_behind)
+  end
+
+  it("compares the original repo when the directory changes during fetch", function()
+    local _, other = open_with_two_repos()
+    vim.cmd.cd(other)
+    finish_fetch({ 1, 0 })
+    submit(comment.comment_popup)
+    finish_fetch({ 1, 0 })
+    assert.same({}, requests)
+    assert.is_true(vim.api.nvim_win_is_valid(comment.comment_popup.winid))
+  end)
+
+  it("retries the original repo after the check fails and the directory changes", function()
+    local source, other = open_with_two_repos()
+    finish_fetch({ 1, 0 })
+    vim.cmd.cd(other)
+    submit(comment.comment_popup)
+    finish_fetch({ 1, 0 })
+    assert.same({}, requests)
+    assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(comment.comment_popup.bufnr, 0, -1, false))
+
+    run_git(source, "push", "-q", "origin", "main")
+    submit(comment.comment_popup)
+    finish_fetch({ 0, 0 })
+    submit(comment.comment_popup)
+    assert.equals(1, #requests)
+    assert.equals("POST", requests[1][2])
+    assert.equals("typed comment", requests[1][3].comment)
+  end)
+end)
