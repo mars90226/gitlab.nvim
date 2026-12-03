@@ -47,6 +47,21 @@ local function delete_bufs(split_bufnr)
   end
 end
 
+---Check that a panel view can still be used after its buffer has been hidden.
+---@param bufnr integer?
+---@return boolean
+local function check_view_buffer(bufnr)
+  if bufnr and vim.api.nvim_buf_is_valid(bufnr) then
+    return true
+  end
+
+  local keymaps = state.settings.keymaps
+  local toggle = not keymaps.disable_all and not keymaps.global.disable_all and keymaps.global.toggle_discussions
+  local shortcut = toggle and (" with " .. toggle) or ""
+  u.notify("The view buffer was removed. Close and reopen the discussion panel" .. shortcut .. ".", vim.log.levels.WARN)
+  return false
+end
+
 ---Re-fetch all discussions and re-render the relevant view.
 ---TODO: simplify the function signature - "unlinked" and "all" should not be two booleans
 ---@param unlinked boolean
@@ -242,6 +257,10 @@ M.move_to_discussion_tree = function()
   local jump_after_menu_selection = function(diagnostic)
     ---Function used to jump to the discussion tree after the discussion tree is opened.
     local jump_after_tree_opened = function()
+      if not check_view_buffer(M.linked_bufnr) then
+        return
+      end
+
       -- All diagnostics in `diagnotics_namespace` have diagnostic_id
       local discussion_id = diagnostic.user_data.discussion_id
       local discussion_node, line_number = M.discussion_tree:get_node("-" .. discussion_id)
@@ -877,15 +896,22 @@ end
 ---Toggle the current view type (or sets it to `override`) and update the view.
 ---@param override? "discussions"|"notes" The view type to select
 M.switch_view_type = function(override)
-  vim.api.nvim_set_option_value("winfixbuf", false, { win = M.split.winid })
-  if override == "discussions" or M.current_view_type == "notes" then
-    M.current_view_type = "discussions"
-    vim.api.nvim_set_current_buf(M.linked_bufnr)
-  elseif override == "notes" or M.current_view_type == "discussions" then
-    M.current_view_type = "notes"
-    vim.api.nvim_set_current_buf(M.unlinked_bufnr)
+  local winid = M.split and M.split.winid
+  if not winid or not vim.api.nvim_win_is_valid(winid) then
+    return
   end
-  vim.api.nvim_set_option_value("winfixbuf", true, { win = M.split.winid })
+
+  local view_type = override or (M.current_view_type == "notes" and "discussions" or "notes")
+  local buffers = { discussions = M.linked_bufnr, notes = M.unlinked_bufnr }
+  local bufnr = buffers[view_type]
+  if not check_view_buffer(bufnr) then
+    return
+  end
+
+  vim.api.nvim_set_option_value("winfixbuf", false, { win = winid })
+  vim.api.nvim_win_set_buf(winid, bufnr)
+  vim.api.nvim_set_option_value("winfixbuf", true, { win = winid })
+  M.current_view_type = view_type
   winbar.update_winbar()
 end
 
