@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync"
 
 	"github.com/harrisoncramer/gitlab.nvim/cmd/app/git"
 	"github.com/hashicorp/go-retryablehttp"
@@ -14,6 +15,7 @@ import (
 )
 
 type ProjectInfo struct {
+	mergeMu   sync.Mutex // Shared by all routes that resolve MergeId.
 	ProjectId string
 	MergeId   int64
 }

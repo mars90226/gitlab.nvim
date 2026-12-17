@@ -9,6 +9,87 @@ local indicators_common = require("gitlab.indicators.common")
 local state = require("gitlab.state")
 local M = {}
 
+---Build a picker callback for GitLab's full-collection replacement APIs.
+---@param kind "label"|"reviewer"|"assignee"
+---@param add boolean
+M.metadata_callback = function(kind, add)
+  local summary = require("gitlab.actions.summary")
+  local session, id = state.session, state.INFO.id
+  local layout = summary.layout_visible and summary.layout
+  local field = kind .. "s"
+  session.pending_updates = session.pending_updates or {}
+  local pending = session.pending_updates
+
+  return function(choice)
+    if not choice then
+      return
+    end
+    if
+      not state.is_current_mr(session, id)
+      or (layout and (not summary.layout_visible or summary.layout ~= layout))
+      or (session.unverified_info and session.unverified_info.id == id)
+      or session.info_conflict
+    then
+      u.notify("MR details not verified. Refresh the summary before editing.", vim.log.levels.WARN)
+      return
+    end
+    if state.info_field_uncertain(field) then
+      u.notify("Refresh the summary to verify the previous " .. kind .. " update.", vim.log.levels.WARN)
+      return
+    end
+    if pending[field] then
+      u.notify("Wait for the previous " .. kind .. " update to finish.", vim.log.levels.WARN)
+      return
+    end
+
+    -- Selection can finish after an INFO refresh. Never mutate the cached list before success.
+    local current = state.INFO[field]
+    local values = kind == "label" and vim.list_slice(current) or u.extract(current, "id")
+    local value = kind == "label" and choice or choice.id
+    if u.contains(values, value) == add then
+      return
+    end
+    if add then
+      table.insert(values, value)
+    else
+      values = u.filter(values, value)
+    end
+
+    local client = require("gitlab.client")
+    local body = kind == "label" and { labels = values } or { ids = values }
+    local function unconfirmed(err)
+      pending[field] = nil
+      -- The Go server also returns structured errors when GitLab's response
+      -- is lost after a write. Preserve the diagnostic and verify the result.
+      local active = state.is_current_mr(session, id)
+      if active then
+        state.invalidate_info_field(field)
+      end
+      local message = string.format("Could not confirm MR %s %s update.", id, kind)
+      if err then
+        message = string.format("%s %s: %s", message, err.message, err.error)
+      end
+      u.notify(message, vim.log.levels.ERROR)
+      if active then
+        state.load_info(summary.update_summary_details)
+      end
+    end
+
+    pending[field] = true
+    client.send_request("/mr/" .. kind, "PUT", body, function(data)
+      if type(data[field]) ~= "table" then
+        return unconfirmed()
+      end
+      pending[field] = nil
+      if state.is_current_mr(session, id) then
+        state.confirm_info_field(field, data[field])
+        u.notify(data.message, vim.log.levels.INFO)
+        summary.update_summary_details()
+      end
+    end, unconfirmed)
+  end
+end
+
 ---Build note header from note.
 ---@param note Note|DraftNote
 ---@return string

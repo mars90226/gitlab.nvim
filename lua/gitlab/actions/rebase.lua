@@ -7,14 +7,11 @@ local M = {}
 ---@field skip_ci? boolean If true, a CI pipeline is not created
 ---@field force? boolean If true, MR is rebased even if MR already is rebased. This is a client-side concept (not sent to Go server)
 
----Return true if the rebase is possible, otherwise false.
----@param opts RebaseOpts
----@return boolean
-local can_rebase = function(opts)
+local function has_clean_tree()
   local u = require("gitlab.utils")
   -- Check if there are local changes (we wouldn't be able to run `git pull` after rebasing)
-  local has_clean_tree, err = require("gitlab.git").has_clean_tree()
-  if not has_clean_tree then
+  local clean, err = require("gitlab.git").has_clean_tree()
+  if not clean then
     u.notify("Cannot rebase when there are changed files", vim.log.levels.ERROR)
     return false
   elseif err ~= nil then
@@ -22,23 +19,21 @@ local can_rebase = function(opts)
     return false
   end
 
-  local state = require("gitlab.state")
+  return true
+end
 
-  local already_rebased = vim.iter(state.MERGEABILITY):find(function(check)
+local function checks_allow_rebase(checks, force)
+  local u = require("gitlab.utils")
+  local already_rebased = vim.iter(checks):find(function(check)
     return check.identifier == "NEED_REBASE" and check.status == "SUCCESS"
   end)
-
-  local force = require("gitlab.state").settings.rebase_mr.force
-  if opts.force ~= nil then
-    force = opts.force
-  end
 
   if already_rebased and not force then
     u.notify("MR is already rebased", vim.log.levels.ERROR)
     return false
   end
 
-  local has_conflicts = vim.iter(state.MERGEABILITY):find(function(check)
+  local has_conflicts = vim.iter(checks):find(function(check)
     return check.identifier == "CONFLICT" and check.status ~= "SUCCESS" and check.status ~= "INACTIVE"
   end)
   if has_conflicts then
@@ -93,16 +88,33 @@ end
 M.rebase = function(opts)
   opts = opts or {}
 
-  if not can_rebase(opts) then
-    return
-  end
-
-  local rebase_body = { skip_ci = require("gitlab.state").settings.rebase_mr.skip_ci }
-  if opts.skip_ci ~= nil then
-    rebase_body.skip_ci = opts.skip_ci
-  end
-
-  confirm_rebase(rebase_body)
+  local state = require("gitlab.state")
+  local session, id = state.session, state.INFO.id
+  state.load_mergeability(function(data)
+    if not state.is_current_mr(session, id) then
+      return
+    end
+    if not has_clean_tree() then
+      return
+    end
+    local force = state.settings.rebase_mr.force
+    if opts.force ~= nil then
+      force = opts.force
+    end
+    -- Never let a newer display refresh override this operation's veto.
+    local checks = data.mergeability_checks
+    if not checks_allow_rebase(checks, force) then
+      return
+    end
+    if checks ~= state.MERGEABILITY and not checks_allow_rebase(state.MERGEABILITY, force) then
+      return
+    end
+    local rebase_body = { skip_ci = state.settings.rebase_mr.skip_ci }
+    if opts.skip_ci ~= nil then
+      rebase_body.skip_ci = opts.skip_ci
+    end
+    confirm_rebase(rebase_body)
+  end)
 end
 
 return M

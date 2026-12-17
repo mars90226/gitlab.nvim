@@ -8,6 +8,7 @@ on:
       - 'cmd/**' # Ignore changes to the Lua code
       - 'go.sum'
       - 'go.mod'
+      - '.github/workflows/go.yaml'
 
 concurrency:
   group: pr-${{ github.workflow }}-${{ github.head_ref }}
@@ -48,4 +49,5 @@ jobs:
       run: make compile
     - name: Test
       run: make test
-
+    - name: Check concurrent MR initialization
+      run: go test -race -count=1 -run '^TestWithMrConcurrentInitialization$' ./cmd/app

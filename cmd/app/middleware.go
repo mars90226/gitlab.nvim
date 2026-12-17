@@ -97,48 +97,59 @@ type withMrMiddleware struct {
 	client MergeRequestLister
 }
 
-// Gets the current merge request ID and attaches it to the projectInfo
 func (m withMrMiddleware) handle(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// If the merge request is already attached, skip the middleware logic
-		if m.data.projectInfo.MergeId == 0 {
-			options := gitlab.ListProjectMergeRequestsOptions{
-				Scope:        gitlab.Ptr("all"),
-				SourceBranch: &m.data.gitInfo.BranchName,
-			}
-
-			if pluginOptions.ChosenMrIID != 0 {
-				options.IIDs = gitlab.Ptr([]int64{pluginOptions.ChosenMrIID})
-			}
-
-			mergeRequests, _, err := m.client.ListProjectMergeRequests(m.data.projectInfo.ProjectId, &options)
-			if err != nil {
-				handleError(w, fmt.Errorf("failed to list merge requests: %w", err), "Failed to list merge requests", http.StatusInternalServerError)
-				return
-			}
-
-			if len(mergeRequests) == 0 {
-				err := fmt.Errorf("branch '%s' does not have any merge requests", m.data.gitInfo.BranchName)
-				handleError(w, err, "No MRs Found", http.StatusNotFound)
-				return
-			}
-
-			if len(mergeRequests) > 1 {
-				err := errors.New("please call gitlab.choose_merge_request()")
-				handleError(w, err, "Multiple MRs found", http.StatusBadRequest)
-				return
-			}
-
-			mergeIdInt := mergeRequests[0].IID
-			m.data.projectInfo.MergeId = mergeIdInt
+		if m.ensureMergeID(w) {
+			next.ServeHTTP(w, r)
 		}
-
-		// Call the next handler if middleware succeeds
-		next.ServeHTTP(w, r)
 	})
 }
 
-// Att
+// Only a successful lookup publishes an immutable ID. Failed lookups can be retried.
+func (m withMrMiddleware) ensureMergeID(w http.ResponseWriter) bool {
+	project := m.data.projectInfo
+	project.mergeMu.Lock()
+	defer project.mergeMu.Unlock()
+	if project.MergeId != 0 {
+		return true
+	}
+
+	options := gitlab.ListProjectMergeRequestsOptions{
+		Scope:        gitlab.Ptr("all"),
+		SourceBranch: &m.data.gitInfo.BranchName,
+	}
+
+	if pluginOptions.ChosenMrIID != 0 {
+		options.IIDs = gitlab.Ptr([]int64{pluginOptions.ChosenMrIID})
+	}
+
+	mergeRequests, _, err := m.client.ListProjectMergeRequests(project.ProjectId, &options)
+	if err != nil {
+		handleError(w, fmt.Errorf("failed to list merge requests: %w", err), "Failed to list merge requests", http.StatusInternalServerError)
+		return false
+	}
+
+	if len(mergeRequests) == 0 {
+		err := fmt.Errorf("branch '%s' does not have any merge requests", m.data.gitInfo.BranchName)
+		handleError(w, err, "No MRs Found", http.StatusNotFound)
+		return false
+	}
+
+	if len(mergeRequests) > 1 {
+		err := errors.New("please call gitlab.choose_merge_request()")
+		handleError(w, err, "Multiple MRs found", http.StatusBadRequest)
+		return false
+	}
+
+	if mergeRequests[0] == nil || mergeRequests[0].IID <= 0 {
+		handleError(w, errors.New("missing or invalid MR IID"), "Invalid merge request", http.StatusBadGateway)
+		return false
+	}
+
+	project.MergeId = mergeRequests[0].IID
+	return true
+}
+
 func withMr(data data, client MergeRequestLister) mw {
 	return withMrMiddleware{data, client}.handle
 }

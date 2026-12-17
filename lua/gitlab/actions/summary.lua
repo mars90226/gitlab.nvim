@@ -4,6 +4,7 @@
 
 local Layout = require("nui.layout")
 local Popup = require("nui.popup")
+local async = require("gitlab.async")
 local git = require("gitlab.git")
 local client = require("gitlab.client")
 local common = require("gitlab.actions.common")
@@ -23,21 +24,76 @@ local M = {
   description_bufnr = nil,
 }
 
----Render a popup with the MR title and description, and, optionally, additional
----metadata configured in `settings.info.fields`.
----The title and description are editable, and changes can be confirmed via the local
----action keybinding, which also closes the popup.
-M.summary = function()
-  if M.layout_visible then
-    M.layout:unmount()
-    M.layout_visible = false
+-- Never replace an edit made while the cached summary was on screen.
+local function refresh_field(buf, original, updated)
+  if vim.deep_equal(original, updated) then
+    return true
+  end
+  local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  if not vim.deep_equal(lines, original) then
+    return vim.deep_equal(lines, updated)
+  end
+  vim.api.nvim_buf_set_lines(buf, 0, -1, false, updated)
+  return true
+end
+
+-- Both opening the summary and changing approval can start a new checks request.
+M.refresh_checks = function()
+  local session, id = state.session, state.INFO.id
+  if M.checks_status ~= "Loading…" then
+    M.checks_status = "Loading…"
+    M.update_summary_details()
+  end
+  local function current()
+    return state.is_current_mr(session, id)
+  end
+  state.load_mergeability(function()
+    M.checks_status = nil
+    M.update_summary_details()
+  end, function(err)
+    M.checks_status = "Unavailable"
+    M.update_summary_details()
+    client.notify_error(err)
+  end, current)
+end
+
+-- A draft can stay visible while the user switches to a different MR.
+local owner
+
+local function current_layout(layout)
+  return M.layout_visible
+    and M.layout == layout
+    and state.is_current_mr(owner.session, owner.id)
+    and vim.api.nvim_buf_is_valid(M.description_bufnr)
+    and vim.api.nvim_buf_is_valid(M.title_bufnr)
+end
+
+local function close(layout)
+  if not M.layout_visible or M.layout ~= layout then
     return
   end
+  M.layout_visible = false
+  local session, id = owner.session, owner.id
+  owner = nil
+  local pending = session.unverified_info
+  if pending and pending.id == id then
+    -- A read already in flight belongs to the period before this popup closed.
+    pending.closed_after = session.info_requested or 0
+  end
+  layout:unmount()
+end
+
+local function open(cached)
+  local session, id = state.session, state.INFO.id
+  local title, description = state.INFO.title, state.INFO.description
+  local description_lines = common.build_content(description)
+  local verified = not cached and not session.saving
+  local refresh_error
+  session.unverified_info = not verified and { id = id } or nil
 
   require("gitlab.git_async").check_current_branch_up_to_date_on_remote()
 
-  local title = state.INFO.title
-  local description_lines = common.build_content(state.INFO.description)
+  M.checks_status = "Loading…"
   local info_lines = state.settings.info.enabled and M.build_info_lines() or { "" }
 
   local layout, title_popup, description_popup, info_popup = M.create_layout(info_lines)
@@ -51,6 +107,7 @@ M.summary = function()
   }
 
   M.layout = layout
+  owner = { session = session, id = id }
   M.info_popup = info_popup
   M.title_popup = title_popup
   M.description_popup = description_popup
@@ -58,11 +115,72 @@ M.summary = function()
   M.layout_visible = true
 
   local function exit()
-    layout:unmount()
-    M.layout_visible = false
+    close(layout)
+  end
+
+  local function current()
+    return current_layout(layout)
+  end
+
+  local function submit()
+    -- Approval can replace INFO for the same MR. Only the two submitted fields must still match.
+    if not current() or not verified or session.info_conflict then
+      u.notify(
+        refresh_error or "MR summary not verified. Wait for refresh or reopen before saving.",
+        vim.log.levels.WARN
+      )
+      return false
+    end
+    if state.INFO.title ~= title or state.INFO.description ~= description then
+      u.notify("MR changed remotely. Copy your edits and reopen before saving.", vim.log.levels.WARN)
+      return false
+    end
+    return M.edit_summary()
+  end
+
+  local function refresh_info()
+    if not current() then
+      return
+    end
+    state.load_info(function(data)
+      local fresh = data.info
+      local title_ok = refresh_field(M.title_bufnr, { title }, { fresh.title })
+      local description_ok =
+        refresh_field(M.description_bufnr, description_lines, common.build_content(fresh.description))
+      verified = title_ok and description_ok
+      if not verified then
+        u.notify("MR changed remotely. Copy your edits and reopen before saving.", vim.log.levels.WARN)
+      end
+      title, description = fresh.title, fresh.description
+      session.unverified_info = nil
+      M.update_summary_details()
+      git.check_mr_in_good_condition()
+    end, function(err)
+      if not current() then
+        return
+      end
+      refresh_error = "MR summary refresh failed. Copy your edits and reopen the summary to retry."
+      local message = err and string.format("%s %s: %s", refresh_error, err.message, err.error) or refresh_error
+      u.notify(message, vim.log.levels.ERROR)
+    end, current)
+  end
+
+  local function refresh_details()
+    M.refresh_checks()
+    if not state.LABELS then
+      client.send_request(state.dependencies.labels.endpoint, "GET", nil, function(data)
+        if current() then
+          state.LABELS = u.ensure_table(data.labels)
+          M.update_summary_details()
+        end
+      end)
+    end
   end
 
   vim.schedule(function()
+    if not current() then
+      return
+    end
     vim.api.nvim_buf_set_lines(description_popup.bufnr, 0, -1, false, description_lines)
     vim.api.nvim_buf_set_lines(title_popup.bufnr, 0, -1, false, { title })
 
@@ -72,33 +190,74 @@ M.summary = function()
 
     popup.set_popup_keymaps(
       description_popup,
-      M.edit_summary,
+      submit,
       miscellaneous.attach_file,
-      { cb = exit, action_before_close = true, action_before_exit = true, save_to_temp_register = true }
+      { cb = exit, action_before_close = true, save_to_temp_register = true }
     )
-    popup.set_popup_keymaps(
-      title_popup,
-      M.edit_summary,
-      nil,
-      { cb = exit, action_before_close = true, action_before_exit = true }
-    )
-    popup.set_popup_keymaps(
-      info_popup,
-      M.edit_summary,
-      nil,
-      { cb = exit, action_before_close = true, action_before_exit = true }
-    )
+    popup.set_popup_keymaps(title_popup, submit, nil, { cb = exit, action_before_close = true })
+    if info_popup then
+      popup.set_popup_keymaps(info_popup, submit, nil, { cb = exit, action_before_close = true })
+    end
+    -- Window cleanup must also run when the default mappings are disabled.
+    for _, pane in ipairs(popups) do
+      vim.api.nvim_create_autocmd("BufWinLeave", {
+        buffer = pane.bufnr,
+        group = require("gitlab.autocmd"),
+        callback = exit,
+        once = true,
+      })
+    end
     popup.set_cycle_popups_keymaps(popups)
 
     vim.api.nvim_set_current_buf(description_popup.bufnr)
-  end)
 
-  git.check_mr_in_good_condition()
+    if session.saving then
+      -- A GET issued before the preceding PUT completes can verify an obsolete draft.
+      session.saving.resume = refresh_info
+    elseif cached then
+      refresh_info()
+    else
+      git.check_mr_in_good_condition()
+    end
+    if info_popup then
+      refresh_details()
+    end
+  end)
+end
+
+local load_summary = async.sequence({}, function()
+  if state.INFO then
+    open(true)
+    return
+  end
+
+  local session, previous_layout = state.session, M.layout
+  client.send_request(state.dependencies.info.endpoint, "GET", nil, function(data)
+    if not state.go_server_running or state.session ~= session or M.layout ~= previous_layout then
+      return
+    end
+    if state.INFO then
+      if state.INFO.id == data.info.id then
+        open(true)
+      end
+      return
+    end
+    state.INFO = data.info
+    open(false)
+  end)
+end)
+
+M.toggle = function()
+  if M.layout_visible then
+    close(M.layout)
+    return
+  end
+  load_summary()
 end
 
 ---Update the contents and layout of the summary popup.
 M.update_summary_details = function()
-  if not M.info_popup or not M.info_popup.bufnr then
+  if not current_layout(M.layout) or not M.info_popup or not M.info_popup.bufnr then
     return
   end
   local details_lines = state.settings.info.enabled and M.build_info_lines() or { "" }
@@ -120,8 +279,11 @@ end
 ---Return the mergeability checks statuses and descriptions.
 ---@return string[]
 local make_mergeability_checks = function()
+  if M.checks_status then
+    return { M.checks_status }
+  end
   local lines = {}
-  for _, check in ipairs(state.MERGEABILITY) do
+  for _, check in ipairs(state.MERGEABILITY or {}) do
     local status = state.settings.mergeability_checks.statuses[check.status]
     if status == nil then
       u.notify(string.format("Unknown mergeability check status: %s", check.status), vim.log.levels.ERROR)
@@ -229,11 +391,35 @@ M.edit_summary = function()
   local description = u.get_buffer_text(M.description_bufnr)
   local title = u.get_buffer_text(M.title_bufnr):gsub("\n", " ")
   local body = { title = title, description = description }
+  local session, id = state.session, state.INFO.id
+  local saving = {}
+  session.saving = saving
+  local function finish()
+    session.saving = nil
+    if saving.resume then
+      saving.resume()
+    end
+  end
+  local function failed(err)
+    if err then
+      client.notify_error(err)
+    else
+      u.notify("Could not confirm the MR summary update.", vim.log.levels.ERROR)
+    end
+    finish()
+  end
   client.send_request("/mr/summary", "PUT", body, function(data)
-    u.notify(data.message, vim.log.levels.INFO)
-    state.INFO.description = data.mr.description
-    state.INFO.title = data.mr.title
-  end)
+    local mr = data.mr
+    if type(mr) ~= "table" or type(mr.title) ~= "string" or type(mr.description) ~= "string" then
+      return failed()
+    end
+    if state.is_current_mr(session, id) then
+      state.confirm_info_field("description", mr.description)
+      state.confirm_info_field("title", mr.title)
+      u.notify(data.message, vim.log.levels.INFO)
+    end
+    finish()
+  end, failed)
 end
 
 ---Create the Summary layout and individual popups that make up the Layout.
@@ -327,7 +513,7 @@ M.color_details = function(bufnr)
   local details_namespace = vim.api.nvim_create_namespace("Details")
   for i, line in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
     if line:match("^* Labels") then
-      for j, label in ipairs(state.LABELS) do
+      for j, label in ipairs(state.LABELS or {}) do
         local start_idx, end_idx = line:find(label.Name, 1, true)
         if start_idx ~= nil and end_idx ~= nil then
           vim.api.nvim_set_hl(0, ("label" .. j), label_hl(label.Color))

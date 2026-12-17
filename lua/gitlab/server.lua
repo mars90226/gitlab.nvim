@@ -17,46 +17,71 @@ local kill_autocmd_created = false
 -- otherwise fire (and might fail to render) while nvim is tearing down.
 local killed_on_exit = false
 
--- Builds the binary if it doesn't exist, and starts the server. If the pre-existing binary has an older
--- tag than the Lua code (exposed via the /version endpoint) then shuts down the server, rebuilds it, and
--- restarts the server again.
+-- All callers waiting for the same process must pass the version check together.
+local starting
+
 M.build_and_start = function(callback)
-  if M.build(false) == false then
+  if not starting and M.build(false) == false then
+    return
+  end
+  M.start(callback, not state.settings.server.binary_provided)
+end
+
+---Start the Go server and notify waiting callers once it is ready.
+M.start = function(callback, check_version)
+  if starting then
+    if starting.cwd ~= vim.fn.getcwd() then
+      u.notify("GitLab is starting in a different working directory.", vim.log.levels.WARN)
+      return
+    end
+    table.insert(starting.callbacks, callback)
     return
   end
 
-  -- When the user provides their own binary, skip the version check and rebuild cycle.
-  -- The user is responsible for keeping their binary up to date.
-  local user_provided_binary = state.settings.server.binary_provided
+  local pending = { cwd = vim.fn.getcwd(), callbacks = { callback } }
+  starting = pending
 
-  M.start(function()
-    if user_provided_binary then
-      callback()
+  local function ready()
+    for _, cb in ipairs(pending.callbacks) do
+      local ok, err = xpcall(cb, debug.traceback)
+      if not ok then
+        u.notify("GitLab startup callback failed: " .. tostring(err), vim.log.levels.ERROR)
+      end
+    end
+  end
+
+  local function activate(port)
+    if starting ~= pending then
+      return
+    end
+    starting = nil
+    state.clear_data()
+    state.settings.server.port = port
+    state.go_server_running = true
+    if not check_version then
+      ready()
       return
     end
     M.get_version(function(versions)
       if versions.plugin_version ~= versions.binary_version then
         M.shutdown(function()
           if M.build(true) then
-            M.start(callback)
+            M.start(ready)
           end
         end)
       else
-        callback()
+        ready()
       end
     end)
-  end)
-end
+  end
 
----Starts the Go server and call the callback provided
-M.start = function(callback)
   if state.settings.port ~= nil and state.settings.server.port == nil then
     state.settings.server.port = state.settings.port
     u.notify("The setting `port` has been renamed `server.port`", vim.log.levels.WARN)
   end
   local port = tonumber(state.settings.server.port) or 0
+  local partial_line = ""
   local parsed_port = nil
-  local callback_called = false
 
   local go_server_settings = {
     gitlab_url = state.settings.gitlab_url,
@@ -107,23 +132,31 @@ M.start = function(callback)
       if data == nil or parsed_port ~= nil then
         return
       end
-      for line in data:gmatch("[^\r\n]+") do
+      -- stdout may split anywhere, even between two digits of the port.
+      local output = partial_line .. data
+      local start = 1
+      while true do
+        local stop = output:find("\n", start, true)
+        if not stop then
+          partial_line = output:sub(start)
+          return
+        end
+        local line = output:sub(start, stop - 1)
+        start = stop + 1
         local matched = line:match("Server started on port:%s+(%d+)")
         if matched ~= nil then
           parsed_port = matched
           vim.schedule(function()
-            state.settings.server.port = matched
-            state.go_server_running = true
-            if not callback_called then
-              callback_called = true
-              callback()
-            end
+            activate(matched)
           end)
           break
         end
       end
     end,
   }, function(out)
+    if starting == pending then
+      starting = nil
+    end
     if out.code ~= 0 and not killed_on_exit then
       vim.schedule(function()
         local msg = "Golang gitlab server exited: code: " .. out.code .. ", signal: " .. (out.signal or 0)
@@ -138,6 +171,7 @@ M.start = function(callback)
   if ok then
     server_system_obj = obj
   else
+    starting = nil
     u.notify("Could not start gitlab.nvim binary: " .. tostring(obj), vim.log.levels.ERROR)
   end
 end
@@ -235,7 +269,6 @@ M.restart = function(cb)
   client.send_request("/shutdown", "POST", { restart = true }, function(data)
     state.go_server_running = false
     M.start(function()
-      state.clear_data()
       if cb then
         cb()
       else
