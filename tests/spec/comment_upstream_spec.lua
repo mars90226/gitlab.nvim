@@ -7,10 +7,15 @@ local state = require("gitlab.state")
 describe("inline comment upstream check", function()
   local original_check, original_request, original_revisions, original_location
   local original_git, original_system, original_cwd, original_ahead_behind
+  local original_registers, original_g
   local fixture
   local finish_check, checks, requests, layout
 
   before_each(function()
+    original_registers = state.settings.popup.temp_registers
+    original_g = vim.fn.getreginfo("g")
+    state.settings.popup.temp_registers = { "g" }
+    vim.fn.setreg("g", "previous")
     original_check = git_async.check_revision_up_to_date_on_remote
     original_request = client.send_request
     original_revisions = state.MR_REVISIONS
@@ -52,6 +57,8 @@ describe("inline comment upstream check", function()
     if layout then
       layout:unmount()
     end
+    state.settings.popup.temp_registers = original_registers
+    vim.fn.setreg("g", original_g)
     git_async.check_revision_up_to_date_on_remote = original_check
     git.base_dir, git.get_current_branch, git.get_remote_branch, git.get_branch_sha = unpack(original_git)
     vim.system = original_system
@@ -85,7 +92,10 @@ describe("inline comment upstream check", function()
     assert.equals(1, checks)
     local editor = comment.comment_popup
     submit(editor)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    vim.fn.setreg("g", "previous")
     submit(comment.draft_popup)
+    assert.equals("typed comment", vim.fn.getreg("g"))
     assert.same({}, requests)
     assert.equals(1, checks)
     assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(editor.bufnr, 0, -1, false))
@@ -104,6 +114,7 @@ describe("inline comment upstream check", function()
     local editor = comment.comment_popup
     finish_check(false)
     submit(editor)
+    assert.equals("typed comment", vim.fn.getreg("g"))
     assert.equals(2, checks)
     assert.same({}, requests)
     assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(editor.bufnr, 0, -1, false))
@@ -112,6 +123,71 @@ describe("inline comment upstream check", function()
     submit(comment.draft_popup)
     assert.equals(1, #requests)
     assert.equals("typed comment", requests[1][3].comment)
+  end)
+
+  it("backs up the latest comment text when retrying from the draft field", function()
+    open({ unlinked = false })
+    finish_check(false)
+    vim.api.nvim_buf_set_lines(comment.comment_popup.bufnr, 0, -1, false, { "first", "second" })
+    submit(comment.draft_popup)
+    assert.equals("first\nsecond", vim.fn.getreg("g"))
+    assert.same({}, requests)
+    assert.is_true(vim.api.nvim_win_is_valid(comment.comment_popup.winid))
+  end)
+
+  it("backs up a blocked submission without an upstream", function()
+    git.get_remote_branch = function()
+      return nil
+    end
+    open({ unlinked = false })
+    submit(comment.comment_popup)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    assert.same({}, requests)
+  end)
+
+  it("preserves the backup on a blank submission and empty close", function()
+    open({ unlinked = false })
+    local editor = comment.comment_popup
+    vim.api.nvim_buf_set_lines(editor.bufnr, 0, -1, false, { "  ", "\t" })
+    submit(editor)
+    assert.equals("previous", vim.fn.getreg("g"))
+    vim.api.nvim_buf_set_lines(editor.bufnr, 0, -1, false, { "" })
+    vim.cmd("quit")
+    assert.equals("previous", vim.fn.getreg("g"))
+  end)
+
+  it("preserves the backup on submission and close with only Unicode whitespace", function()
+    open({ unlinked = false })
+    local editor = comment.comment_popup
+    local spaces = vim.fn.nr2char(0x3000) .. vim.fn.nr2char(0x00A0)
+    vim.api.nvim_buf_set_lines(editor.bufnr, 0, -1, false, { spaces, "\t" })
+    submit(editor)
+    assert.equals("previous", vim.fn.getreg("g"))
+    vim.cmd("quit")
+    assert.equals("previous", vim.fn.getreg("g"))
+  end)
+
+  it("discards later edits without undoing a blocked submission's backup", function()
+    open({ unlinked = false })
+    local editor = comment.comment_popup
+    finish_check(false)
+    submit(editor)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    vim.api.nvim_buf_set_lines(editor.bufnr, 0, -1, false, { "discarded edit" })
+    local winid = editor.winid
+    vim.api.nvim_feedkeys(state.settings.keymaps.popup.discard_changes, "xt", false)
+    assert.is_false(vim.api.nvim_win_is_valid(winid))
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    assert.same({ "g" }, state.settings.popup.temp_registers)
+    assert.same({}, requests)
+  end)
+
+  it("saves nonblank text verbatim on close", function()
+    open({ unlinked = true })
+    vim.api.nvim_set_current_win(comment.comment_popup.winid)
+    vim.api.nvim_buf_set_lines(comment.comment_popup.bufnr, 0, -1, false, { "  first", "last  " })
+    vim.cmd("quit")
+    assert.equals("  first\nlast  ", vim.fn.getreg("g"))
   end)
 
   it("opens and submits unlinked notes without checking the upstream", function()
@@ -128,6 +204,7 @@ describe("inline comment upstream check", function()
       return "updated"
     end
     submit(comment.comment_popup)
+    assert.equals("typed comment", vim.fn.getreg("g"))
     assert.same({}, requests)
     assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(comment.comment_popup.bufnr, 0, -1, false))
   end)

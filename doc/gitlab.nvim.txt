@@ -570,11 +570,13 @@ nvim.
 
 NOTE: The `temp_registers` are also filled with the contents of the popup when
 pressing the `keymaps.popup.perform_action` keybinding, even if the action
-that was supposed to be performed fails.
+that was supposed to be performed fails. If an upstream check blocks an inline
+comment, the comment text is saved immediately and the popup stays open.
+Empty or whitespace-only text never replaces an existing backup.
 
-If you don't want the popup contents to be saved to the `temp_registers`, quit
-the popup using the `keymaps.pupup.discard_changes` keybinding, which is `ZQ`
-by default (compare the builtin |ZQ| command).
+To close the popup without saving the current edits, use
+`keymaps.popup.discard_changes` (default `ZQ`, compare |ZQ|). This leaves
+any backup from an earlier blocked submission intact.
 
 
 DISCUSSIONS AND NOTES                      *gitlab.nvim.discussions-and-notes*

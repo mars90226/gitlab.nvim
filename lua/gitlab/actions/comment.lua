@@ -223,28 +223,35 @@ M.create_comment_layout = function(opts)
     end, vim.log.levels.ERROR)
   end
 
+  local function upstream_ready()
+    if not source_repo or not source_branch or not source_sha or not source_upstream then
+      u.notify(
+        "No upstream was available when this comment was opened. Reopen it after configuring one.",
+        vim.log.levels.ERROR
+      )
+      return false
+    end
+    if upstream_ok == nil then
+      u.notify("Checking upstream. Submit again once it passes.", vim.log.levels.INFO)
+      return false
+    end
+    if git.get_branch_sha(source_repo, source_branch) ~= source_sha then
+      u.notify("The source branch has changed. Reopen the comment on the updated diff.", vim.log.levels.ERROR)
+      return false
+    end
+    if not upstream_ok then
+      check_branch()
+      u.notify("Retrying upstream check. Submit again once it passes.", vim.log.levels.INFO)
+      return false
+    end
+    return true
+  end
+
   local function submit(text)
-    if check_upstream then
-      if not source_repo or not source_branch or not source_sha or not source_upstream then
-        u.notify(
-          "No upstream was available when this comment was opened. Reopen it after configuring one.",
-          vim.log.levels.ERROR
-        )
-        return false
-      end
-      if upstream_ok == nil then
-        u.notify("Checking upstream. Submit again once it passes.", vim.log.levels.INFO)
-        return false
-      end
-      if git.get_branch_sha(source_repo, source_branch) ~= source_sha then
-        u.notify("The source branch has changed. Reopen the comment on the updated diff.", vim.log.levels.ERROR)
-        return false
-      end
-      if not upstream_ok then
-        check_branch()
-        u.notify("Retrying upstream check. Submit again once it passes.", vim.log.levels.INFO)
-        return false
-      end
+    if check_upstream and not upstream_ready() then
+      -- The popup stays open, so BufWinLeave won't back up this attempt.
+      popup.save_to_temp_registers(text)
+      return false
     end
     confirm_create_comment(text, unlinked, opts.discussion_id)
     vim.api.nvim_set_current_win(current_win)
