@@ -48,6 +48,12 @@ function async:fetch(dependencies, i, args)
     return
   end
 
+  if dependency.state == "INFO" or dependency.state == "MERGEABILITY" then
+    return state.load_new_state(dependency.state:lower(), function()
+      self:fetch(dependencies, i + 1, args)
+    end)
+  end
+
   -- Call the API, set the data, and then call the next API
   -- TODO: Add a on_error callback that will call choose_merge_request for the user:
   -- function(data)
@@ -58,7 +64,11 @@ function async:fetch(dependencies, i, args)
   -- Find a way to pass the right OPTS.open_reviewer option - don't open the reviewer if
   -- the user just wanted to see the summary, add a reviewer, or similar.
   local body = dependency.body and dependency.body(args) or nil
+  local session = state.session
   client.send_request(dependency.endpoint, dependency.method or "GET", body, function(data)
+    if session ~= state.session then
+      return
+    end
     state[dependency.state] = dependency.key and data[dependency.key] or data
     -- TODO: Consider if this cannot be called outside of the send_request callback to
     -- fetch the dependencies in parallel rather than in sequence and run self.cb in
@@ -69,6 +79,7 @@ end
 
 ---Return a function that will start fetching in sequence the dependencies and will
 ---execute `cb` with the args the function is called with.
+---Changing sessions while dependencies load cancels the sequence without calling `cb`.
 ---Sets plugin configuration and builds and starts the server if necessary.
 ---@generic T
 ---@param dependencies GitlabDependency[]

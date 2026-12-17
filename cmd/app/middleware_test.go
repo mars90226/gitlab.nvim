@@ -3,9 +3,14 @@ package app
 import (
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/harrisoncramer/gitlab.nvim/cmd/app/git"
+	gitlab "gitlab.com/gitlab-org/api/client-go"
 )
 
 type FakePayload struct {
@@ -90,6 +95,78 @@ func TestWithMrMiddleware(t *testing.T) {
 		assert(t, data.Message, "Multiple MRs found")
 		assert(t, data.Error, "please call gitlab.choose_merge_request()")
 	})
+}
+
+type countingMRLister struct {
+	calls atomic.Int32
+	mr    *gitlab.BasicMergeRequest
+}
+
+func (l *countingMRLister) ListProjectMergeRequests(any, *gitlab.ListProjectMergeRequestsOptions, ...gitlab.RequestOptionFunc) ([]*gitlab.BasicMergeRequest, *gitlab.Response, error) {
+	l.calls.Add(1)
+	return []*gitlab.BasicMergeRequest{l.mr}, makeResponse(http.StatusOK), nil
+}
+
+func TestWithMrConcurrentInitialization(t *testing.T) {
+	d := data{projectInfo: &ProjectInfo{}, gitInfo: &git.GitData{BranchName: "foo"}}
+	lister := &countingMRLister{mr: &gitlab.BasicMergeRequest{IID: 10}}
+	start := make(chan struct{})
+	entered := make(chan int64, 2)
+	release := make(chan struct{})
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer close(release)
+
+	// Separate routes share the project, but must not serialize their handlers.
+	for _, path := range []string{"/mr/info", "/mr/info/mergeability"} {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		handler := middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			entered <- d.projectInfo.MergeId
+			<-release
+		}), withMr(d, lister))
+		wg.Go(func() {
+			<-start
+			handler.ServeHTTP(httptest.NewRecorder(), request)
+		})
+	}
+	close(start)
+	timeout := time.After(5 * time.Second)
+	for range 2 {
+		select {
+		case id := <-entered:
+			assert(t, id, int64(10))
+		case <-timeout:
+			t.Fatal("both handlers must run before either returns")
+		}
+	}
+	assert(t, lister.calls.Load(), int32(1))
+}
+
+func TestWithMrRetriesInitialization(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		lister MergeRequestLister
+		status int
+	}{
+		{"GitLab error", fakeMergeRequestLister{testBase: testBase{errFromGitlab: true}}, http.StatusInternalServerError},
+		{"no MR", fakeMergeRequestLister{emptyResponse: true}, http.StatusNotFound},
+		{"multiple MRs", fakeMergeRequestLister{multipleMrs: true}, http.StatusBadRequest},
+		{"nil MR", &countingMRLister{}, http.StatusBadGateway},
+		{"missing IID", &countingMRLister{mr: &gitlab.BasicMergeRequest{}}, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := data{projectInfo: &ProjectInfo{}, gitInfo: &git.GitData{BranchName: "foo"}}
+			request := makeRequest(t, http.MethodGet, "/mr/info", nil)
+			failed := middleware(fakeHandler{}, withMr(d, tc.lister))
+			_, status := getFailData(t, failed, request)
+			assert(t, status, tc.status)
+			assert(t, d.projectInfo.MergeId, int64(0))
+
+			retry := middleware(fakeHandler{}, withMr(d, fakeMergeRequestLister{}))
+			getSuccessData(t, retry, request)
+			assert(t, d.projectInfo.MergeId, int64(10))
+		})
+	}
 }
 
 func TestValidatorMiddleware(t *testing.T) {

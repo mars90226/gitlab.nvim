@@ -7,6 +7,8 @@ local u = require("gitlab.utils")
 local List = require("gitlab.utils.list")
 
 local M = {
+  -- A restarted server may reuse its port for a different MR.
+  session = {},
   ahead_behind = { nil, nil },
   -- Initial states of the discussion trees
   discussion_tree = {
@@ -639,34 +641,205 @@ M.dependencies = {
   },
 }
 
----Load new state for a dependency and execute callback with the data it returns.
+-- Record which GETs were already in flight at PUT confirmation. Comparing
+-- values alone misses a field that changed and then returned to its old value.
+M.confirm_info_field = function(field, value)
+  local session = M.session
+  session.info_writes = session.info_writes or {}
+  session.info_writes[field] = session.info_requested or 0
+  M.INFO[field] = value
+end
+
+-- A read already in flight when a PUT failed cannot resolve its outcome.
+M.invalidate_info_field = function(field)
+  local session = M.session
+  session.uncertain_updates = session.uncertain_updates or {}
+  session.uncertain_updates[field] = session.info_requested or 0
+end
+
+M.info_field_uncertain = function(field)
+  local session = M.session
+  local cutoff = session.uncertain_updates and session.uncertain_updates[field]
+  return cutoff ~= nil and (session.info_applied or 0) <= cutoff
+end
+
+local editable_fields = { "title", "description", "labels", "reviewers", "assignees" }
+
+---@param on_success fun(data:SuccessResponse)
+---@param on_error? fun(data:ErrorResponse?)
+---@param current? fun():boolean Whether the requesting popup is still active
+M.load_info = function(on_success, on_error, current)
+  local client = require("gitlab.client")
+  local session, original = M.session, M.INFO
+  local request = (session.info_requested or 0) + 1
+  session.info_requested = request
+  local before = {}
+  if original then
+    for _, field in ipairs(editable_fields) do
+      before[field] = vim.deepcopy(original[field])
+    end
+  end
+  client.send_request(M.dependencies.info.endpoint, "GET", nil, function(data)
+    if session ~= M.session or (current and not current()) then
+      return
+    end
+    local fresh = data.info
+    if M.INFO and M.INFO.id ~= fresh.id then
+      return
+    end
+    -- Only a read started after the conflict can verify the disputed data.
+    if session.info_conflict and request <= session.info_conflict then
+      return M.load_info(on_success, on_error, current)
+    end
+    -- Request order does not guarantee the order GitLab read the MR.
+    -- Even an earlier request may reveal a conflicting remote edit.
+    local earlier = request < (session.info_applied or 0)
+    for _, field in ipairs(editable_fields) do
+      local written = session.info_writes and session.info_writes[field]
+      if written and request <= written then
+        fresh[field] = M.INFO[field]
+      elseif earlier or M.INFO ~= original then
+        if not vim.deep_equal(M.INFO[field], fresh[field]) then
+          session.info_conflict = session.info_requested
+          return M.load_info(on_success, on_error, current)
+        end
+      elseif original and not vim.deep_equal(before[field], original[field]) then
+        fresh[field] = original[field]
+      end
+    end
+    if earlier then
+      -- Editable fields agree. Keep the more recent status and pipeline.
+      data.info = M.INFO
+      return on_success(data)
+    end
+    session.info_conflict = nil
+    session.info_applied = request
+    M.INFO = fresh
+    local pending = session.unverified_info
+    if pending and pending.id == fresh.id and pending.closed_after and request > pending.closed_after then
+      session.unverified_info = nil
+    end
+    on_success(data)
+  end, function(err)
+    if session == M.session then
+      (on_error or client.notify_error)(err)
+    end
+  end)
+end
+
+-- An empty list is valid. Missing or incomplete checks must not let rebase proceed unchecked.
+local function valid_checks(checks)
+  if not vim.islist(checks) then
+    return false
+  end
+  for _, check in ipairs(checks) do
+    if
+      type(check) ~= "table"
+      or type(check.identifier) ~= "string"
+      or check.identifier == ""
+      or type(check.status) ~= "string"
+      or check.status == ""
+    then
+      return false
+    end
+  end
+  return true
+end
+
+-- The popup subscribes to accepted checks from its own refresh onward.
+-- Return the request's own checks for operations such as rebase. Readers
+-- like gitlab.data use the newest accepted cache via async.sequence.
+M.load_mergeability = function(on_success, on_error, current)
+  local client = require("gitlab.client")
+  local session = M.session
+  local request = (session.checks_requested or 0) + 1
+  session.checks_requested = request
+  if current then
+    session.checks_view = { request = request, current = current, update = on_success }
+  end
+  local function active()
+    return session == M.session and (not current or (session.checks_view.request == request and current()))
+  end
+  local function failed(err)
+    if not active() or (current and request < (session.checks_applied or 0)) then
+      return
+    end
+    (on_error or client.notify_error)(err)
+  end
+  client.send_request(M.dependencies.mergeability.endpoint, "GET", nil, function(data)
+    if not active() then
+      return
+    end
+    if not valid_checks(data.mergeability_checks) then
+      return failed({
+        message = "Could not load mergeability checks",
+        error = "Expected a list of checks with identifiers and statuses",
+      })
+    end
+    if request > (session.checks_applied or 0) then
+      session.checks_applied = request
+      M.MERGEABILITY = data.mergeability_checks
+      local view = session.checks_view
+      if view and request >= view.request and view.current() then
+        view.update()
+      end
+    end
+    if not current then
+      on_success(data)
+    end
+  end, failed)
+end
+
+---Load a dependency. A session change cancels both callbacks and resets update counters.
 ---@param dep string The dependency name to re-load
 ---@param on_success fun(data:SuccessResponse) The function to call with the dependency data
 ---@param on_error? fun(data:ErrorResponse?) The function to call when the request fails
 M.load_new_state = function(dep, on_success, on_error)
   local client = require("gitlab.client")
+  if dep == "info" then
+    return M.load_info(on_success, on_error)
+  elseif dep == "mergeability" then
+    return M.load_mergeability(on_success, on_error)
+  end
   local dependency = M.dependencies[dep]
+  local session = M.session
   client.send_request(
     dependency.endpoint,
     dependency.method or "GET",
     dependency.body and dependency.body() or nil,
     function(data)
+      if session ~= M.session then
+        return
+      end
       if dependency.key then
         M[dependency.state] = u.ensure_table(data[dependency.key])
       end
       on_success(data) -- To set data manually...
     end,
-    on_error
+    function(err)
+      if session ~= M.session then
+        return
+      end
+      if on_error then
+        on_error(err)
+      else
+        client.notify_error(err)
+      end
+    end
   )
+end
+
+M.is_current_mr = function(session, id)
+  return M.go_server_running and M.session == session and M.INFO and M.INFO.id == id
 end
 
 ---Clear out all of the previously fetched data.
 ---Used to reset plugin state when the Go server is restarted.
 M.clear_data = function()
-  M.INFO = nil
-  -- FIXME: The following loop should use pairs instead of ipairs to actually clear the
-  -- state.
-  for _, dep in ipairs(M.dependencies) do
+  M.session = {}
+  M.discussion_tree.updating = 0
+  M.discussion_tree.last_updated = nil
+  for _, dep in pairs(M.dependencies) do
     M[dep.state] = nil
   end
 end

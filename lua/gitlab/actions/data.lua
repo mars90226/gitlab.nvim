@@ -16,7 +16,7 @@ local draft_notes = state.dependencies.draft_notes
 ---@field type "info"|"user"|"labels"|"mergeability"|"project_members"|"revisions"|"pipeline"|"draft_notes"
 ---@field refresh boolean If true, refresh the data by hitting Gitlab's APIs again.
 
----Load the data about the current MR, and execute callback with the date as an argument.
+---Pass the requested MR data to the callback unless the session changes during loading.
 ---@param resources GitlabResource[]
 ---@param cb fun(data)
 ---@return nil

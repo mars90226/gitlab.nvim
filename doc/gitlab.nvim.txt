@@ -955,9 +955,12 @@ description, the author, and the title. Can be configured via the `info` field
 in the setup call.
 >lua
   require("gitlab").summary()
-
-The summary can be edited. Once you have made changes, send them to Gitlab via
-the `keymaps.popup.perform_action` keybinding.
+<
+When cached information is available, you can start editing immediately.
+Wait for the background refresh to finish before submitting changes with
+`keymaps.popup.perform_action`. If the refresh fails or your edits
+conflict with remote changes, copy your draft before reopening the summary.
+Then reapply your edits to the updated text.
 
                                                          *gitlab.nvim.approve*
 gitlab.approve() ~
@@ -1232,9 +1235,9 @@ information (title, description, etc), project members, pipeline status, etc.
       vim.print("The user data is: ", data.user)
   end)
 
-If the resources have not yet been fetched from Gitlab, this function will
-perform API calls for them. Once the data has been fetched, the callback will
-execute and passed the data as an argument.
+This function fetches missing resources from GitLab and passes the data to
+the callback. If the GitLab session changes while the resources are loading
+(for example, when the server restarts), the callback will not run.
 
     Parameters: ~
         • {resources}: (table) A list of {resource} blocks to fetch.

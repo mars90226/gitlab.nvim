@@ -21,7 +21,6 @@ local health = require("gitlab.health")
 
 local user = state.dependencies.user
 local info = state.dependencies.info
-local mergeability = state.dependencies.mergeability
 local labels_dep = state.dependencies.labels
 local project_members = state.dependencies.project_members
 local latest_pipeline = state.dependencies.latest_pipeline
@@ -52,11 +51,7 @@ end
 
 return {
   setup = setup,
-  summary = async.sequence({
-    u.merge(info, { refresh = true }),
-    u.merge(mergeability, { refresh = true }),
-    labels_dep,
-  }, summary.summary),
+  summary = summary.toggle,
   approve = async.sequence({ info }, approvals.approve),
   revoke = async.sequence({ info }, approvals.revoke),
   add_reviewer = async.sequence({ info, project_members }, assignees_and_reviewers.add_reviewer),
@@ -83,7 +78,7 @@ return {
   end,
   pipeline = async.sequence({ latest_pipeline }, pipeline.open),
   merge = async.sequence({ u.merge(info, { refresh = true }) }, merge.merge),
-  rebase = async.sequence({ u.merge(mergeability, { refresh = true }), info }, rebase.rebase),
+  rebase = async.sequence({ info }, rebase.rebase),
   -- Discussion Tree Actions 🌴
   toggle_discussions = function()
     if discussions.split_visible then
