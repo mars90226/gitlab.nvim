@@ -68,6 +68,18 @@ local function exit(popup, opts)
   end
 end
 
+-- Lua's %S treats multibyte Unicode White_Space characters as content.
+local non_whitespace = vim.regex([=[[^ \u0009-\u000d\u0085\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]]=])
+
+M.save_to_temp_registers = function(text)
+  if not non_whitespace:match_str(text) then
+    return
+  end
+  for _, register in ipairs(require("gitlab.state").settings.popup.temp_registers) do
+    vim.fn.setreg(register, text)
+  end
+end
+
 -- These keymaps are buffer specific and are set dynamically when popups mount
 M.set_popup_keymaps = function(popup, action, linewise_action, opts)
   local settings = require("gitlab.state").settings
@@ -129,10 +141,7 @@ M.set_popup_keymaps = function(popup, action, linewise_action, opts)
     vim.api.nvim_create_autocmd("BufWinLeave", {
       buffer = popup.bufnr,
       callback = function()
-        local text = u.get_buffer_text(popup.bufnr)
-        for _, register in ipairs(settings.popup.temp_registers) do
-          vim.fn.setreg(register, text)
-        end
+        M.save_to_temp_registers(u.get_buffer_text(popup.bufnr))
       end,
       desc = "Save popup contents to temp registers.",
       group = GitlabGroup,
