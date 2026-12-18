@@ -94,6 +94,7 @@ M.settings = {
     global = {
       disable_all = false,
       add_assignee = "glaa",
+      assign_to_author = "glar",
       delete_assignee = "glad",
       add_label = "glla",
       delete_label = "glld",
@@ -403,6 +404,12 @@ M.set_global_keymaps = function()
     vim.keymap.set("n", keymaps.global.add_assignee, function()
       require("gitlab").add_assignee()
     end, { desc = "Add MR assignee", nowait = keymaps.global.add_assignee_nowait })
+  end
+
+  if keymaps.global.assign_to_author then
+    vim.keymap.set("n", keymaps.global.assign_to_author, function()
+      require("gitlab").assign_to_author()
+    end, { desc = "Assign MR to author only", nowait = keymaps.global.assign_to_author_nowait })
   end
 
   if keymaps.global.delete_assignee then

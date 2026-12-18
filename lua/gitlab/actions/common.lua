@@ -9,10 +9,10 @@ local indicators_common = require("gitlab.indicators.common")
 local state = require("gitlab.state")
 local M = {}
 
----Build a picker callback for GitLab's full-collection replacement APIs.
+---Build a callback for GitLab's full-collection replacement APIs.
 ---@param kind "label"|"reviewer"|"assignee"
----@param add boolean
-M.metadata_callback = function(kind, add)
+---@param operation "add"|"remove"|"replace"
+M.metadata_callback = function(kind, operation)
   local summary = require("gitlab.actions.summary")
   local session, id = state.session, state.INFO.id
   local layout = summary.layout_visible and summary.layout
@@ -46,10 +46,16 @@ M.metadata_callback = function(kind, add)
     local current = state.INFO[field]
     local values = kind == "label" and vim.list_slice(current) or u.extract(current, "id")
     local value = kind == "label" and choice or choice.id
-    if u.contains(values, value) == add then
+    if operation == "replace" then
+      if #values == 1 and values[1] == value then
+        summary.update_summary_details()
+        u.notify("MR is already assigned only to its author.", vim.log.levels.INFO)
+        return
+      end
+      values = { value }
+    elseif u.contains(values, value) == (operation == "add") then
       return
-    end
-    if add then
+    elseif operation == "add" then
       table.insert(values, value)
     else
       values = u.filter(values, value)
@@ -83,7 +89,15 @@ M.metadata_callback = function(kind, add)
       pending[field] = nil
       if state.is_current_mr(session, id) then
         state.confirm_info_field(field, data[field])
-        u.notify(data.message, vim.log.levels.INFO)
+        if operation == "replace" then
+          if #data[field] == 1 and data[field][1].id == value then
+            u.notify(string.format("Assigned MR !%s back to @%s", state.INFO.iid, choice.username), vim.log.levels.INFO)
+          else
+            u.notify("GitLab did not assign the MR solely to its author.", vim.log.levels.WARN)
+          end
+        else
+          u.notify(data.message, vim.log.levels.INFO)
+        end
         summary.update_summary_details()
       end
     end, unconfirmed)

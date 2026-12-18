@@ -25,11 +25,11 @@ end
 
 M.add_popup = function()
   local unused_labels = u.difference(get_all_labels(), state.INFO.labels)
-  vim.ui.select(unused_labels, { prompt = "Choose label to add" }, common.metadata_callback("label", true))
+  vim.ui.select(unused_labels, { prompt = "Choose label to add" }, common.metadata_callback("label", "add"))
 end
 
 M.delete_popup = function()
-  vim.ui.select(state.INFO.labels, { prompt = "Choose label to delete" }, common.metadata_callback("label", false))
+  vim.ui.select(state.INFO.labels, { prompt = "Choose label to delete" }, common.metadata_callback("label", "remove"))
 end
 
 return M

@@ -390,6 +390,7 @@
 ---
 ---@class KeymapsGlobal: KeymapTable
 ---@field disable_all? boolean Disable all built-in keymaps
+---@field assign_to_author? string Replace all assignees with the merge request author
 ---@field add_assignee? string Add an assignee to the merge request
 ---@field delete_assignee? string Delete an assignee from the merge request
 ---@field add_label? string Add a label from the merge request

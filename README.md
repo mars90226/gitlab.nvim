@@ -163,6 +163,7 @@ These keymaps are available globally (i.e., in any buffer).
 | --------- | ------------------------------------------------------------------------------------------------- |
 | `g?`      | Open a help popup for local keymaps                                                               |
 | `glaa`    | Add assignee                                                                                      |
+| `glar`    | Replace all assignees with the MR author, leaving reviewers unchanged                               |
 | `glad`    | Delete assignee                                                                                   |
 | `glla`    | Add label                                                                                         |
 | `glld`    | Delete label                                                                                      |
