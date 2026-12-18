@@ -7,6 +7,15 @@ local List = require("gitlab.utils.list")
 local state = require("gitlab.state")
 local M = {}
 
+M.assign_to_author = function()
+  local author = state.INFO.author
+  if type(author) ~= "table" or type(author.id) ~= "number" or author.id <= 0 then
+    u.notify("Cannot assign MR without a valid author ID.", vim.log.levels.WARN)
+    return
+  end
+  common.metadata_callback("assignee", "replace")(author)
+end
+
 M.add_assignee = function()
   M.add_popup("assignee")
 end
@@ -32,7 +41,7 @@ local function select_member(type, add)
     format_item = function(user)
       return user.username .. " (" .. user.name .. ")"
     end,
-  }, common.metadata_callback(type, add))
+  }, common.metadata_callback(type, add and "add" or "remove"))
 end
 
 M.add_popup = function(type)

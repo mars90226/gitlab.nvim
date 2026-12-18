@@ -309,7 +309,16 @@ end
 M.build_info_lines = function()
   local info = state.INFO
   local options = {
-    author = { title = "Author", content = "@" .. info.author.username .. " (" .. info.author.name .. ")" },
+    author = {
+      title = "Author",
+      content = function()
+        local author = info.author
+        if type(author) ~= "table" or type(author.username) ~= "string" or type(author.name) ~= "string" then
+          return "Unavailable"
+        end
+        return "@" .. author.username .. " (" .. author.name .. ")"
+      end,
+    },
     created_at = { title = "Created", content = u.format_to_local(info.created_at, vim.fn.strftime("%z")) },
     updated_at = { title = "Updated", content = u.time_since(info.updated_at) },
     detailed_merge_status = { title = "Status", content = info.detailed_merge_status },

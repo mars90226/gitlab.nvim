@@ -58,6 +58,7 @@ return {
   delete_reviewer = async.sequence({ info, project_members }, assignees_and_reviewers.delete_reviewer),
   add_label = async.sequence({ info, labels_dep }, labels.add_label),
   delete_label = async.sequence({ info, labels_dep }, labels.delete_label),
+  assign_to_author = async.sequence({ u.merge(info, { refresh = true }) }, assignees_and_reviewers.assign_to_author),
   add_assignee = async.sequence({ info, project_members }, assignees_and_reviewers.add_assignee),
   delete_assignee = async.sequence({ info, project_members }, assignees_and_reviewers.delete_assignee),
   create_comment = async.sequence({ info, revisions }, comment.create_comment),

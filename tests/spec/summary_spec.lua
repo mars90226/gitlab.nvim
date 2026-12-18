@@ -1253,6 +1253,99 @@ describe("MR summary", function()
     assert.same({ "A" }, take("/mr/label").body.labels)
   end)
 
+  it("assigns only the author without changing reviewers or repeating a pending write", function()
+    info.iid, info.author.id = 7, 1
+    info.assignees = { info.author, { id = 2 } }
+    info.reviewers = { { id = 3 } }
+    local function assign()
+      gitlab.assign_to_author()
+      respond("/mr/info", { info = vim.deepcopy(info) })
+    end
+    assign()
+    local update = take("/mr/assignee")
+    assert.same({ ids = { 1 } }, update.body)
+    assert.equals(2, #state.INFO.assignees)
+    assign()
+    assert.same({}, requests)
+    update.success({ assignees = { info.author } })
+    assert.same({ info.author }, state.INFO.assignees)
+    assert.same({ { id = 3 } }, state.INFO.reviewers)
+    assert.same({}, requests)
+  end)
+
+  it("refreshes the open summary without writing when the author is now the only assignee", function()
+    state.settings.info.fields = { "assignees" }
+    info.author.id, info.author.name = 1, "Alice"
+    info.assignees = { { id = 2, name = "Bob" } }
+    open_verified()
+    assert.matches("Bob", details())
+
+    local fresh = vim.deepcopy(info)
+    fresh.assignees = { fresh.author }
+    gitlab.assign_to_author()
+    respond("/mr/info", { info = fresh })
+    assert.same({}, requests)
+    assert.matches("Alice", details())
+    assert.not_matches("Bob", details())
+  end)
+
+  local function capture_notification_levels()
+    local levels = {}
+    u.notify = function(_, level)
+      table.insert(levels, level)
+    end
+    return levels
+  end
+
+  for _, invalid in ipairs({ "missing ID", "null author" }) do
+    it("warns without assigning for a " .. invalid, function()
+      local levels = capture_notification_levels()
+      if invalid == "null author" then
+        info.author = vim.NIL
+      end
+      gitlab.assign_to_author()
+      respond("/mr/info", { info = vim.deepcopy(info) })
+      assert.same({ vim.log.levels.WARN }, levels)
+      assert.same({}, requests)
+    end)
+  end
+
+  it("opens the summary after a null author and displays the author once refreshed", function()
+    state.settings.info.fields = { "author" }
+    info.author.id = 1
+    local missing = vim.deepcopy(info)
+    missing.author = vim.NIL
+    gitlab.assign_to_author()
+    respond("/mr/info", { info = missing })
+    assert.same({}, requests)
+
+    gitlab.summary()
+    wait_for_popup()
+    assert.matches("Unavailable", details())
+    respond("/mr/info", { info = vim.deepcopy(info) })
+    assert.matches("@a %(A%)", details())
+    assert.not_matches("Unavailable", details())
+  end)
+
+  for _, case in ipairs({
+    { name = "someone other than the author", assignees = { { id = 3 } } },
+    { name = "the author and another assignee", assignees = { { id = 1 }, { id = 3 } } },
+  }) do
+    it("warns and keeps the actual assignees when GitLab returns " .. case.name, function()
+      local levels = capture_notification_levels()
+      info.iid, info.author.id = 7, 1
+      info.assignees = { { id = 2 } }
+      gitlab.assign_to_author()
+      respond("/mr/info", { info = vim.deepcopy(info) })
+      local update = take("/mr/assignee")
+      assert.same({ ids = { 1 } }, update.body)
+      update.success({ assignees = vim.deepcopy(case.assignees) })
+      assert.same(case.assignees, state.INFO.assignees)
+      assert.same({ vim.log.levels.WARN }, levels)
+      assert.same({}, requests)
+    end)
+  end
+
   it("applies member changes to the latest list and ignores late mutation replies", function()
     local a, b, c = { id = 1, name = "A" }, { id = 2, name = "B" }, { id = 3, name = "C" }
     state.PROJECT_MEMBERS = { a, b, c }

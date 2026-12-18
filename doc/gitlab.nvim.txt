@@ -240,6 +240,7 @@ you call this function with no values the defaults will be used:
       global = {
         disable_all = false, -- Disable all global mappings created by the plugin
         add_assignee = "glaa",
+        assign_to_author = "glar",
         delete_assignee = "glad",
         add_label = "glla",
         delete_label = "glld",
@@ -746,6 +747,8 @@ are available in the current project:
   require("gitlab").delete_assignee()
 <
 
+Use `glar` to assign the MR back to its author. See |gitlab.nvim.assign_to_author|.
+
 RESTARTING THE GO SERVER                              *gitlab.nvim.restarting*
 
 The `gitlab.nvim` server will shut down automatically when you exit Neovim.
@@ -1106,6 +1109,15 @@ Toggles whether the discussion tree is sorted by the "latest_reply", with
 threads with the most recent activity on top (the default), or by
 "original_comment", with the oldest threads on top.
 
+                                                *gitlab.nvim.assign_to_author*
+gitlab.assign_to_author() ~
+
+Replaces all assignees with the current merge request author without changing
+reviewers. The default mapping is `glar`. No update is sent if the author is
+already the only assignee.
+>lua
+  require("gitlab").assign_to_author()
+<
                                                     *gitlab.nvim.add_assignee*
 gitlab.add_assignee() ~
 
