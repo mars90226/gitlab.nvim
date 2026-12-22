@@ -8,6 +8,7 @@ local u = require("gitlab.utils")
 local server = require("gitlab.server")
 local state = require("gitlab.state")
 local async = require("diffview.async")
+local RevType = require("diffview.vcs.rev").RevType
 
 local M = {
   is_open = false,
@@ -213,9 +214,31 @@ M.get_reviewer_data = function()
     return
   end
 
+  -- set_revs updates the view before Diffview replaces the displayed files.
+  local diff_refs = state.INFO.diff_refs
+  local function matches(file, expected, endpoint)
+    local rev = file and file.rev
+    if not rev then
+      return false
+    end
+    if rev.type == RevType.LOCAL then
+      -- With --imply-local the working tree has no commit of its own.
+      return endpoint
+        and endpoint.type == RevType.LOCAL
+        and M.diffview.rev_arg == diff_refs.base_sha .. ".." .. diff_refs.head_sha
+    end
+    return rev.commit == expected
+  end
+  if
+    not matches(diffview_layout.a.file, diff_refs.base_sha, M.diffview.left)
+    or not matches(diffview_layout.b.file, diff_refs.head_sha, M.diffview.right)
+  then
+    u.notify("The displayed diff is out of date. Wait for the reviewer to refresh and try again.", vim.log.levels.WARN)
+    return
+  end
+
   local start_line, end_line = get_visual_selection_boundaries()
   local new_file_focused = M.is_new_file_focused(vim.api.nvim_get_current_win())
-  local diff_refs = state.INFO.diff_refs
 
   return {
     old_file_name = M.is_file_renamed() and diffview_layout.a.file.path or diffview_layout.b.file.path,
