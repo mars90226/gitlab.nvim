@@ -203,7 +203,12 @@ M.create_comment_layout = function(opts)
   local unlinked = opts.unlinked or false
   local check_upstream = not unlinked and opts.discussion_id == nil
   local source_repo, source_branch, source_upstream, source_sha
+  local location, start_sha
   if check_upstream then
+    -- The checkout can advance before the reviewer replaces its displayed diff.
+    location = M.location
+    local revision = state.MR_REVISIONS and state.MR_REVISIONS[1]
+    start_sha = revision and revision.start_commit_sha
     source_repo = git.base_dir()
     source_branch = git.get_current_branch()
     source_upstream = git.get_remote_branch()
@@ -229,6 +234,19 @@ M.create_comment_layout = function(opts)
         "No upstream was available when this comment was opened. Reopen it after configuring one.",
         vim.log.levels.ERROR
       )
+      return false
+    end
+    local revision = state.MR_REVISIONS and state.MR_REVISIONS[1]
+    if
+      not revision
+      or M.location ~= location
+      or location.reviewer_data.new_sha ~= source_sha
+      or revision.head_commit_sha ~= location.reviewer_data.new_sha
+      or revision.base_commit_sha ~= location.reviewer_data.old_sha
+      or not start_sha
+      or revision.start_commit_sha ~= start_sha
+    then
+      u.notify("The review revision changed. Reopen the comment on the updated diff.", vim.log.levels.ERROR)
       return false
     end
     if upstream_ok == nil then

@@ -3,6 +3,7 @@ local comment = require("gitlab.actions.comment")
 local git = require("gitlab.git")
 local git_async = require("gitlab.git_async")
 local state = require("gitlab.state")
+local reviewer = require("gitlab.reviewer")
 
 describe("inline comment upstream check", function()
   local original_check, original_request, original_revisions, original_location
@@ -46,9 +47,16 @@ describe("inline comment upstream check", function()
     client.send_request = function(endpoint, method, body)
       requests[#requests + 1] = { endpoint, method, body }
     end
-    state.MR_REVISIONS = { { head_commit_sha = "head" } }
+    state.MR_REVISIONS = { { base_commit_sha = "base", start_commit_sha = "start", head_commit_sha = "head" } }
     comment.location = {
-      reviewer_data = { file_name = "sample.txt", old_file_name = "sample.txt", start_line = 2, end_line = 2 },
+      reviewer_data = {
+        file_name = "sample.txt",
+        old_file_name = "sample.txt",
+        start_line = 2,
+        end_line = 2,
+        old_sha = "base",
+        new_sha = "head",
+      },
       location_data = { new_line = 2 },
     }
   end)
@@ -197,6 +205,137 @@ describe("inline comment upstream check", function()
     assert.equals(1, #requests)
   end)
 
+  for _, field in ipairs({ "base_commit_sha", "start_commit_sha", "head_commit_sha" }) do
+    it("keeps the original inline text if the review changes " .. field, function()
+      open({ unlinked = false })
+      finish_check(true)
+      state.MR_REVISIONS[1][field] = "updated"
+      submit(comment.comment_popup)
+      assert.same({}, requests)
+      assert.equals("typed comment", vim.fn.getreg("g"))
+      assert.is_true(vim.api.nvim_win_is_valid(comment.comment_popup.winid))
+      assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(comment.comment_popup.bufnr, 0, -1, false))
+    end)
+  end
+
+  describe("while Diffview refreshes its files", function()
+    local original_info, original_view, original_tab, original_diff, original_changes
+    local files
+
+    before_each(function()
+      original_info, original_view, original_tab = state.INFO, reviewer.diffview, reviewer.tabid
+      original_diff, original_changes = git.diff_files, git.has_changes
+      state.INFO = { diff_refs = { base_sha = "base", head_sha = "head" } }
+      files = {
+        a = { file = { path = "sample.txt", rev = { commit = "base" } } },
+        b = { file = { path = "sample.txt", rev = { commit = "head" }, bufnr = vim.api.nvim_get_current_buf() } },
+      }
+      reviewer.tabid = vim.api.nvim_get_current_tabpage()
+      reviewer.diffview = { cur_layout = files, panel = { cur_file = { path = "sample.txt", status = "M" } } }
+      git.diff_files = function()
+        return "@@ -0,0 +1,2 @@\n+inserted\n+target"
+      end
+      git.has_changes = function()
+        return false
+      end
+    end)
+
+    after_each(function()
+      state.INFO, reviewer.diffview, reviewer.tabid = original_info, original_view, original_tab
+      git.diff_files, git.has_changes = original_diff, original_changes
+    end)
+
+    it("accepts an implied local file only while the view still maps it to the reviewed range", function()
+      local local_rev = { type = require("diffview.vcs.rev").RevType.LOCAL }
+      files.b.file.rev = local_rev
+      reviewer.diffview.right = local_rev
+      reviewer.diffview.rev_arg = "base..head"
+      assert.is_not_nil(comment.new_location_from_reviewer())
+
+      reviewer.diffview.rev_arg = "base..previous"
+      assert.is_nil(comment.new_location_from_reviewer())
+      reviewer.diffview.rev_arg = "base..head"
+      reviewer.diffview.right = { commit = "head" }
+      assert.is_nil(comment.new_location_from_reviewer())
+    end)
+
+    for _, side in ipairs({ "a", "b" }) do
+      it("blocks an outdated file on side " .. side .. " until the layout catches up", function()
+        local revision = files[side].file.rev
+        local current = revision.commit
+        revision.commit = "previous"
+        comment.create_comment()
+        assert.is_nil(comment.location)
+        assert.equals(0, checks)
+        assert.same({}, requests)
+
+        revision.commit = current
+        local location = comment.new_location_from_reviewer()
+        assert.equals("head", location.reviewer_data.new_sha)
+        assert.equals("base", location.reviewer_data.old_sha)
+      end)
+    end
+  end)
+
+  it("blocks an updated checkout while both the location and MR metadata are still stale", function()
+    git.get_branch_sha = function()
+      return "updated"
+    end
+    open({ unlinked = false })
+    finish_check(true)
+    submit(comment.comment_popup)
+    assert.same({}, requests)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    assert.is_true(vim.api.nvim_win_is_valid(comment.comment_popup.winid))
+    assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(comment.comment_popup.bufnr, 0, -1, false))
+  end)
+
+  it("blocks a replacement location on another line of the same revision", function()
+    open({ unlinked = false })
+    finish_check(true)
+    comment.location = vim.deepcopy(comment.location)
+    comment.location.reviewer_data.start_line = 3
+    comment.location.reviewer_data.end_line = 3
+    comment.location.location_data.new_line = 3
+    submit(comment.draft_popup)
+    assert.same({}, requests)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    assert.is_true(vim.api.nvim_win_is_valid(comment.comment_popup.winid))
+    assert.same({ "typed comment" }, vim.api.nvim_buf_get_lines(comment.comment_popup.bufnr, 0, -1, false))
+  end)
+
+  it("blocks an old location opened after checkout but before the reviewer refreshed", function()
+    git.get_branch_sha = function()
+      return "updated"
+    end
+    open({ unlinked = false })
+    finish_check(true)
+    state.MR_REVISIONS = { { base_commit_sha = "base", start_commit_sha = "start", head_commit_sha = "updated" } }
+    submit(comment.draft_popup)
+    assert.same({}, requests)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+    assert.is_true(vim.api.nvim_win_is_valid(comment.comment_popup.winid))
+  end)
+
+  it("blocks submission after the reviewer clears its revisions", function()
+    open({ unlinked = false })
+    finish_check(true)
+    state.MR_REVISIONS = nil
+    submit(comment.comment_popup)
+    assert.same({}, requests)
+    assert.equals("typed comment", vim.fn.getreg("g"))
+  end)
+
+  it("accepts a refreshed revision with the same SHAs", function()
+    open({ unlinked = false })
+    finish_check(true)
+    state.MR_REVISIONS = vim.deepcopy(state.MR_REVISIONS)
+    submit(comment.comment_popup)
+    assert.equals(1, #requests)
+    assert.equals("head", requests[1][3].head_commit_sha)
+    assert.equals(2, requests[1][3].new_line)
+  end)
+
   it("keeps the comment open if the source branch moves after validation", function()
     open({ unlinked = false })
     finish_check(true)
@@ -250,6 +389,9 @@ describe("inline comment upstream check", function()
     end
 
     vim.cmd.cd(source)
+    local head = run_git(source, "rev-parse", "HEAD")
+    comment.location.reviewer_data.new_sha = head
+    state.MR_REVISIONS[1].head_commit_sha = head
     open({ unlinked = false })
     return source, other
   end
