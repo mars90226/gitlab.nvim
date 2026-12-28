@@ -271,7 +271,7 @@
 ---@class InfoSettings
 ---@field enabled? boolean
 ---@field horizontal? boolean Display metadata to the left of the summary rather than underneath
----@field fields? ("author" | "created_at" | "updated_at" | "merge_status" | "draft" | "conflicts" | "assignees" | "reviewers" | "pipeline" | "branch" | "target_branch" | "auto_merge" | "delete_branch" | "squash" | "labels" | "web_url" | "mergeability_checks")[]
+---@field fields? ("author" | "created_at" | "updated_at" | "state" | "merge_status" | "draft" | "conflicts" | "assignees" | "reviewers" | "pipeline" | "branch" | "target_branch" | "auto_merge" | "delete_branch" | "squash" | "labels" | "web_url" | "mergeability_checks")[]
 
 ---@class MergeabilityChecksSettings
 ---@field statuses MergeabilityStatuses

@@ -231,6 +231,14 @@ M.check_current_branch_up_to_date_on_remote = function(log_level)
   return M.evaluate_ahead_behind(ahead, behind, remote_branch, log_level)
 end
 
+---Return the relative time or date when the MR was merged or closed, if available.
+M.mr_state_age = function(info)
+  local timestamp = ({ merged = info.merged_at, closed = info.closed_at })[info.state]
+  if type(timestamp) == "string" and timestamp ~= "" then
+    return require("gitlab.utils").time_since(timestamp)
+  end
+end
+
 ---Warn user if the current MR is in a bad state (closed, has conflicts, merged).
 M.check_mr_in_good_condition = function()
   local state = require("gitlab.state")
@@ -240,12 +248,9 @@ M.check_mr_in_good_condition = function()
     u.notify("This merge request has conflicts!", vim.log.levels.WARN)
   end
 
-  if state.INFO.state == "closed" then
-    u.notify(string.format("This MR was closed %s", u.time_since(state.INFO.closed_at)), vim.log.levels.WARN)
-  end
-
-  if state.INFO.state == "merged" then
-    u.notify(string.format("This MR was merged %s", u.time_since(state.INFO.merged_at)), vim.log.levels.WARN)
+  if state.INFO.state == "closed" or state.INFO.state == "merged" then
+    local age = M.mr_state_age(state.INFO)
+    u.notify("This MR was " .. state.INFO.state .. (age and " " .. age or ""), vim.log.levels.WARN)
   end
 end
 

@@ -321,7 +321,18 @@ M.build_info_lines = function()
     },
     created_at = { title = "Created", content = u.format_to_local(info.created_at, vim.fn.strftime("%z")) },
     updated_at = { title = "Updated", content = u.time_since(info.updated_at) },
-    detailed_merge_status = { title = "Status", content = info.detailed_merge_status },
+    state = {
+      title = "State",
+      content = function()
+        if type(info.state) ~= "string" or info.state == "" then
+          return "Unavailable"
+        end
+        local name = info.state:gsub("^%l", string.upper)
+        local age = git.mr_state_age(info)
+        return age and string.format("%s (%s)", name, age) or name
+      end,
+    },
+    detailed_merge_status = { title = "Merge Status", content = info.detailed_merge_status },
     draft = { title = "Draft", content = (info.draft and "Yes" or "No") },
     conflicts = { title = "Merge Conflicts", content = (info.has_conflicts and "Yes" or "No") },
     assignees = { title = "Assignees", content = u.make_readable_list(info.assignees, "name") },
@@ -529,7 +540,16 @@ M.color_details = function(bufnr)
           vim.hl.range(bufnr, details_namespace, ("label" .. j), { i - 1, start_idx - 1 }, { i - 1, end_idx })
         end
       end
-    elseif line:match("^* Status") then
+    elseif line:match("^* State") then
+      local start_idx, end_idx, name = line:find(nbsp .. "(%a+)")
+      local hl = ({ Opened = "DiagnosticOk", Merged = "GitLabMerged", Closed = "DiagnosticError" })[name]
+      if hl then
+        if hl == "GitLabMerged" then
+          vim.api.nvim_set_hl(0, hl, { fg = "#a371f7", ctermfg = 141, default = true })
+        end
+        vim.hl.range(bufnr, details_namespace, hl, { i - 1, start_idx + #nbsp - 1 }, { i - 1, end_idx })
+      end
+    elseif line:match("^* Merge Status") then
       local status = line:match("[^" .. nbsp .. "]-$")
       local hl = ({
         blocked_status = "DiagnosticError",

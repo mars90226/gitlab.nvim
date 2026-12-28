@@ -110,6 +110,65 @@ describe("MR summary", function()
     end
   end)
 
+  local function assert_state_highlight(name, group)
+    local buf = summary.info_popup.bufnr
+    local ns = vim.api.nvim_create_namespace("Details")
+    for i, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+      if line:match("^%* State") then
+        local row = i - 1
+        local marks = vim.api.nvim_buf_get_extmarks(buf, ns, { row, 0 }, { row, -1 }, { details = true })
+        assert.equals(1, #marks)
+        local mark = marks[1]
+        assert.equals(group, mark[4].hl_group)
+        assert.equals(row, mark[4].end_row)
+        assert.equals(name, line:sub(mark[3] + 1, mark[4].end_col))
+        return
+      end
+    end
+    error("Missing State row")
+  end
+
+  it("shows and highlights the default MR state separately from mergeability on refresh", function()
+    state.settings.info.fields = saved.state.settings.info.fields
+    info.state = "opened"
+    gitlab.summary()
+    wait_for_popup()
+    assert_state_highlight("Opened", "DiagnosticOk")
+    local merged = vim.tbl_extend("force", info, {
+      state = "merged",
+      merged_at = "2025-12-20T12:00:00.000Z",
+      closed_at = "2025-12-10T12:00:00.000Z",
+      detailed_merge_status = "not_open",
+    })
+    respond("/mr/info", { info = merged })
+    assert_state_highlight("Merged", "GitLabMerged")
+    assert.is_truthy(details():find("Merged (" .. u.time_since(merged.merged_at) .. ")", 1, true))
+    assert.matches("%* Merge Status.+not_open", details())
+  end)
+
+  it("allows hiding or moving state and shows the closure time", function()
+    info.state, info.closed_at = "closed", "2025-12-10T12:00:00.000Z"
+    assert.is_nil(table.concat(summary.build_info_lines()):find("* State", 1, true))
+    state.settings.info.fields = { "merge_status", "state" }
+    gitlab.summary()
+    wait_for_popup()
+    assert_state_highlight("Closed", "DiagnosticError")
+    local line = vim.api.nvim_buf_get_lines(summary.info_popup.bufnr, 1, 2, false)[1]
+    assert.is_truthy(line:find("Closed (" .. u.time_since(info.closed_at) .. ")", 1, true))
+  end)
+
+  it("still shows the state and warns when the closure time is missing", function()
+    info.state, info.closed_at = "closed", vim.NIL
+    state.settings.info.fields = { "state" }
+    assert.matches("^%* State.+Closed$", summary.build_info_lines()[1])
+    local warning
+    u.notify = function(message, level)
+      warning = { message, level }
+    end
+    require("gitlab.git").check_mr_in_good_condition()
+    assert.same({ "This MR was closed", vim.log.levels.WARN }, warning)
+  end)
+
   local function mock_starts()
     state.go_server_running = false
     state.INFO = nil

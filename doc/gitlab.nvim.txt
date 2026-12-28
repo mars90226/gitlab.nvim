@@ -382,7 +382,8 @@ you call this function with no values the defaults will be used:
         "author",
         "created_at",
         "updated_at",
-        "merge_status",
+        "state", -- MR state and when it was merged or closed, if available
+        "merge_status", -- Merge Status reports mergeability
         "draft",
         "conflicts",
         "assignees",
